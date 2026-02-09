@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>GG Map Scraper</title>
+    <link
+      rel="stylesheet"
+      href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+      crossorigin=""
+    />
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <div class="background">
+      <div class="orb orb-1"></div>
+      <div class="orb orb-2"></div>
+      <div class="grid"></div>
+    </div>
+
+    <main class="app">
+      <header class="hero">
+        <div>
+          <p class="eyebrow">Google Maps Data Lab</p>
+          <h1>GG Map Scraper</h1>
+          <p class="subtitle">Nhap tu khoa, chon so luong, tu dong cuon va trich xuat dia diem. Xuat Excel/CSV chi trong vai phut.</p>
+        </div>
+        <div class="hero-actions">
+          <button id="logoutBtn" class="btn ghost small">Dang xuat</button>
+        </div>
+      </header>
+
+      <section class="grid-two">
+        <section class="panel form-panel">
+          <div class="panel-title">Thong tin tim kiem</div>
+          <div class="form-grid">
+            <label class="field">
+              <span>Tu khoa</span>
+              <input id="keyword" type="text" placeholder="Vi du: quan bia Ha Noi" />
+            </label>
+            <label class="field">
+              <span>So luong can lay</span>
+              <input id="limit" type="number" min="1" step="1" value="30" />
+            </label>
+            <label class="field">
+              <span>Toa do tam (Lat)</span>
+              <input id="centerLat" type="number" step="0.000001" placeholder="21.028511" />
+            </label>
+            <label class="field">
+              <span>Toa do tam (Lng)</span>
+              <input id="centerLng" type="number" step="0.000001" placeholder="105.804817" />
+            </label>
+            <label class="field">
+              <span>Ban kinh (km)</span>
+              <input id="radiusKm" type="number" step="0.1" placeholder="5" />
+            </label>
+            <label class="field checkbox">
+              <input id="headful" type="checkbox" checked />
+              <span>Mo trinh duyet (de xu ly CAPTCHA)</span>
+            </label>
+            <label class="field">
+              <span>2Captcha API Key</span>
+              <input id="captchaApiKey" type="text" placeholder="Nhap API key cua 2captcha (de tu dong giai CAPTCHA)" autocomplete="off" />
+              <small style="color: #5d5a55; font-size: 0.85em; display: block; margin-top: 4px;">De trong neu khong muon tu dong giai CAPTCHA. Key lay tai 2captcha.com</small>
+            </label>
+          </div>
+
+          <div class="actions">
+            <button id="startBtn" class="btn primary">Bat dau</button>
+            <button id="stopBtn" class="btn ghost" disabled>Dung lai</button>
+            <div class="divider"></div>
+            <button id="exportXlsx" class="btn" disabled>Export Excel</button>
+            <button id="exportCsv" class="btn" disabled>Export CSV</button>
+          </div>
+
+          <div class="log">
+            <div class="panel-title">Nhat ky</div>
+            <div id="logStream" class="log-stream"></div>
+          </div>
+        </section>
+
+        <section class="panel map-panel">
+          <div class="panel-title">Ban do + Trang thai</div>
+          <div class="status-row">
+            <div>
+              <div class="status-label">Trang thai</div>
+              <div id="status" class="status-value">Idle</div>
+            </div>
+            <div class="status-progress">
+              <div class="progress">
+                <div id="progressBar" class="progress-bar"></div>
+              </div>
+              <div class="status-meta"><span id="count">0</span>/<span id="total">0</span></div>
+            </div>
+          </div>
+          <div class="map-controls">
+            <div class="search-box">
+              <input id="mapSearch" type="text" placeholder="Tim vi tri (dia chi, quan, phuong...)" />
+              <div id="searchResults" class="search-results"></div>
+            </div>
+            <button id="locateBtn" class="btn ghost">Lay vi tri hien tai</button>
+            <button id="fitBtn" class="btn ghost">Zoom ket qua</button>
+            <button id="clearCenterBtn" class="btn ghost">Xoa toa do tam</button>
+          </div>
+          <div id="map" class="map"></div>
+          <div class="map-note">Tim vi tri hoac click vao ban do de chon toa do tam. Keo diem de dieu chinh nhanh.</div>
+        </section>
+      </section>
+
+      <section class="panel results-panel">
+        <div class="panel-title">Bang du lieu</div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Ten</th>
+                <th>Danh muc</th>
+                <th>Danh gia</th>
+                <th>So review</th>
+                <th>Dia chi</th>
+                <th>Dien thoai</th>
+                <th>Website</th>
+                <th>Lat</th>
+                <th>Lng</th>
+                <th>Map</th>
+              </tr>
+            </thead>
+            <tbody id="resultsBody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <script
+      src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+      integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+      crossorigin=""
+    ></script>
+    <script src="/static/app.js" defer></script>
+  </body>
+</html>

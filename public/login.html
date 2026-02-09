@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Dang nhap - GG Map Scraper</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <div class="background">
+      <div class="orb orb-1"></div>
+      <div class="orb orb-2"></div>
+      <div class="grid"></div>
+    </div>
+
+    <main class="app">
+      <section class="panel login-panel">
+        <div class="panel-title">Dang nhap</div>
+        <p class="subtitle">Nhap tai khoan va mat khau de su dung he thong.</p>
+
+        <div class="form-grid">
+          <label class="field">
+            <span>Tai khoan</span>
+            <input id="username" type="text" placeholder="admin" />
+          </label>
+          <label class="field">
+            <span>Mat khau</span>
+            <input id="password" type="password" placeholder="••••••" />
+          </label>
+        </div>
+
+        <div class="actions">
+          <button id="loginBtn" class="btn primary">Dang nhap</button>
+        </div>
+
+        <div id="loginError" class="login-error"></div>
+      </section>
+    </main>
+
+    <script>
+      const loginBtn = document.getElementById('loginBtn');
+      const username = document.getElementById('username');
+      const password = document.getElementById('password');
+      const loginError = document.getElementById('loginError');
+
+      loginBtn.addEventListener('click', async () => {
+        loginError.textContent = '';
+        const res = await fetch('/api/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: username.value.trim(),
+            password: password.value.trim()
+          })
+        });
+
+        if (res.ok) {
+          window.location.href = '/';
+          return;
+        }
+
+        const data = await res.json().catch(() => ({}));
+        loginError.textContent = data.error || 'Dang nhap that bai.';
+      });
+    </script>
+  </body>
+</html>
