@@ -176,15 +176,15 @@ const isWithinRadius = (placeLat, placeLng, centerLat, centerLng, radiusKm) => {
 
 const radiusToZoom = (radiusKm) => {
   if (!Number.isFinite(radiusKm) || radiusKm <= 0) return 14;
-  if (radiusKm <= 0.5) return 16;
-  if (radiusKm <= 1) return 15;
-  if (radiusKm <= 2) return 14;
-  if (radiusKm <= 5) return 13;
-  if (radiusKm <= 10) return 12;
-  if (radiusKm <= 20) return 11;
-  if (radiusKm <= 50) return 10;
-  if (radiusKm <= 100) return 9;
-  return 8;
+  if (radiusKm <= 0.5) return 17;
+  if (radiusKm <= 1) return 16;
+  if (radiusKm <= 2) return 15;
+  if (radiusKm <= 5) return 14;
+  if (radiusKm <= 10) return 13;
+  if (radiusKm <= 20) return 12;
+  if (radiusKm <= 50) return 11;
+  if (radiusKm <= 100) return 10;
+  return 9;
 };
 
 const buildSearchUrl = (keyword, centerLat, centerLng, radiusKm) => {
@@ -205,9 +205,8 @@ const getText = async (page, selectors) => {
   return '';
 };
 
-const extractPlaceDetails = async (page) => {
-  await page.waitForSelector('h1', { timeout: 60000 });
-
+/** Trích xuất thông tin place từ DOM (dùng chung cho trang place và panel overlay) */
+const extractPlaceInfoFromDOM = async (page) => {
   const name = await getText(page, [
     'h1.DUwDvf',
     'h1.fontHeadlineLarge',
@@ -302,9 +301,15 @@ const extractPlaceDetails = async (page) => {
     return { address, phone, website, plusCode, openingHours };
   });
 
+  return { name, category, rating, reviewCount, info };
+};
+
+/** Trích xuất từ trang place đầy đủ (URL thay đổi) */
+const extractPlaceDetails = async (page) => {
+  await page.waitForSelector('h1', { timeout: 60000 });
+  const { name, category, rating, reviewCount, info } = await extractPlaceInfoFromDOM(page);
   const mapUrl = page.url();
   const { lat, lng } = extractLatLng(mapUrl);
-
   return {
     name,
     category,
@@ -321,6 +326,51 @@ const extractPlaceDetails = async (page) => {
   };
 };
 
+/** Trích xuất từ panel overlay (click item trong danh sách, không chuyển trang) */
+const extractFromPanel = async (page, placeUrl) => {
+  const panelSelectors = [
+    'h1.DUwDvf',
+    'h1.fontHeadlineLarge',
+    'h1[role="heading"]',
+    '[data-item-id="address"]'
+  ];
+  await Promise.race(
+    panelSelectors.map((sel) => page.waitForSelector(sel, { timeout: 10000 }))
+  ).catch(() => {});
+  await sleep(1400);
+  const { name, category, rating, reviewCount, info } = await extractPlaceInfoFromDOM(page);
+  const { lat, lng } = extractLatLng(placeUrl);
+  return {
+    name,
+    category,
+    rating,
+    review_count: reviewCount,
+    address: info.address,
+    phone: info.phone,
+    website: info.website,
+    plus_code: info.plusCode,
+    opening_hours: info.openingHours,
+    lat,
+    lng,
+    map_url: placeUrl
+  };
+};
+
+/**
+ * Kiểm tra đã tới cuối danh sách (Google hiện "You've reached the end of the list" / "Bạn đã xem hết...")
+ */
+const hasReachedEndOfList = async (page) => {
+  return await page.evaluate(() => {
+    const text = document.body.innerText || '';
+    const lower = text.toLowerCase();
+    if (lower.includes("you've reached the end of the list")) return true;
+    if (lower.includes('end of the list')) return true;
+    if (lower.includes('đã xem hết danh sách') || lower.includes('xem hết danh sách')) return true;
+    if (lower.includes('reached the end')) return true;
+    return false;
+  });
+};
+
 /**
  * Lấy danh sách link từ feed hiện tại (chưa scroll)
  */
@@ -332,22 +382,54 @@ const getLinksFromFeed = async (page) => {
 };
 
 /**
- * Cuộn feed để tải thêm địa điểm
+ * Click vào item trong feed theo href (mở panel chi tiết)
  */
-const scrollFeed = async (page) => {
-  await page.evaluate(() => {
-    const feed = document.querySelector('div[role="feed"]');
-    if (feed) feed.scrollBy(0, feed.scrollHeight);
-  });
-  await sleep(1500);
+const clickFeedItemByHref = async (page, href) => {
+  const clicked = await page.evaluate((targetHref) => {
+    const links = document.querySelectorAll('div[role="feed"] a[href*="/maps/place/"]');
+    for (const a of links) {
+      const normalized = a.href.split('&')[0];
+      if (normalized === targetHref) {
+        a.scrollIntoView({ block: 'center' });
+        a.click();
+        return true;
+      }
+    }
+    return false;
+  }, href);
+  if (!clicked) throw new Error('Khong tim thay item trong feed');
 };
 
 /**
- * Luồng mới với 2 tab:
- * - Tab 1 (feedPage): Giữ trang tìm kiếm, cuộn và lấy link
- * - Tab 2 (detailPage): Mở link từ tab 1, trích xuất thông tin
+ * Cuộn feed để tải thêm địa điểm
+ * Google Maps: feed nằm trong scrollable pane. Thử nhiều cách: scroll feed, scroll pane cha, Page Down
  */
-const collectAndExtractStreaming = async (feedPage, detailPage, job, searchUrl, onProgress, isCancelled) => {
+const scrollFeed = async (page, waitMs = 1800) => {
+  await page.evaluate(() => {
+    const feed = document.querySelector('div[role="feed"]');
+    if (feed) {
+      feed.scrollBy(0, feed.scrollHeight);
+      const scrollParent = feed.closest('[style*="overflow"]') || feed.parentElement;
+      if (scrollParent && scrollParent.scrollHeight > scrollParent.clientHeight) {
+        scrollParent.scrollTop = scrollParent.scrollHeight;
+      }
+    }
+  });
+  await sleep(400);
+  try {
+    const feed = await page.$('div[role="feed"]');
+    if (feed) {
+      await feed.focus();
+      await page.keyboard.press('PageDown');
+    }
+  } catch (_) {}
+  await sleep(waitMs - 400);
+};
+
+/**
+ * Luồng 1 tab: Click item trong danh sách → Panel overlay mở → Trích xuất (không chuyển trang)
+ */
+const collectAndExtractStreaming = async (page, job, searchUrl, onProgress, isCancelled) => {
   const visitedLinks = new Set();
   let stuckCount = 0;
   const hasRadiusFilter =
@@ -358,36 +440,50 @@ const collectAndExtractStreaming = async (feedPage, detailPage, job, searchUrl, 
 
   broadcast('log', {
     message: hasRadiusFilter
-      ? `Dung 2 tab: Tab 1 cuon, Tab 2 trich xuat (loc theo ban kinh ${job.radiusKm}km)...`
-      : 'Dung 2 tab: Tab 1 cuon, Tab 2 trich xuat...'
+      ? `1 tab: Click + trich xuat tu panel (loc theo ban kinh ${job.radiusKm}km)...`
+      : '1 tab: Click + trich xuat tu panel...'
   });
 
-  // Tab 1: Mở trang tìm kiếm và cuộn ban đầu
-  await feedPage.goto(searchUrl, { waitUntil: 'domcontentloaded' });
-  await sleep(2000);
-  
-  if (job.captchaApiKey) {
-    await detectAndSolveCaptcha(feedPage, job.captchaApiKey);
-  }
-  
-  // Cuộn ban đầu để load link
-  await scrollFeed(feedPage);
+  await page.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
+  await sleep(2500);
 
-  while (job.results.length < job.limit && stuckCount < 8) {
+  if (job.captchaApiKey) {
+    await detectAndSolveCaptcha(page, job.captchaApiKey);
+  }
+
+  await scrollFeed(page, 2000);
+  await scrollFeed(page, 2000);
+
+  while (job.results.length < job.limit && stuckCount < 16) {
     if (isCancelled()) break;
 
-    // Tab 1: Lấy link từ feed
-    let links = await getLinksFromFeed(feedPage);
+    let links = await getLinksFromFeed(page);
     let newLinks = links.filter((l) => !visitedLinks.has(l));
-    
+
     if (newLinks.length === 0) {
-      broadcast('log', { message: 'Tab 1: Cuon de tai them dia diem...' });
-      await scrollFeed(feedPage);
-      stuckCount += 1;
-      if (stuckCount >= 3) {
-        broadcast('log', { message: 'Khong tim thay them dia diem moi. Dung lai.' });
+      const atEnd = await hasReachedEndOfList(page);
+      if (atEnd) {
+        broadcast('log', { message: 'Da xem het danh sach. Dung cuon.' });
+        break;
       }
-      continue;
+      broadcast('log', { message: 'Cuon de tai them dia diem...' });
+      for (let i = 0; i < 6; i++) {
+        await scrollFeed(page, 2500);
+      }
+      links = await getLinksFromFeed(page);
+      newLinks = links.filter((l) => !visitedLinks.has(l));
+      if (newLinks.length === 0) {
+        const atEndAgain = await hasReachedEndOfList(page);
+        if (atEndAgain) {
+          broadcast('log', { message: 'Da xem het danh sach. Dung cuon.' });
+          break;
+        }
+        stuckCount += 1;
+        if (stuckCount >= 6) {
+          broadcast('log', { message: 'Khong tim thay them dia diem moi. Dung lai.' });
+        }
+        continue;
+      }
     }
 
     stuckCount = 0;
@@ -398,19 +494,30 @@ const collectAndExtractStreaming = async (feedPage, detailPage, job, searchUrl, 
 
       visitedLinks.add(link);
       broadcast('log', {
-        message: `[${job.results.length + 1}/${job.limit}] Tab 2: Mo dia diem (${visitedLinks.size} da xem)...`
+        message: `[${job.results.length + 1}/${job.limit}] Trich xuat (${visitedLinks.size} da xem)...`
       });
 
       try {
-        // Tab 2: Mở link và trích xuất
-        await detailPage.goto(link, { waitUntil: 'domcontentloaded' });
-        await sleep(1200);
+        await clickFeedItemByHref(page, link);
+        await sleep(1600);
 
         if (job.captchaApiKey) {
-          await detectAndSolveCaptcha(detailPage, job.captchaApiKey);
+          await detectAndSolveCaptcha(page, job.captchaApiKey);
         }
 
-        const detail = await extractPlaceDetails(detailPage);
+        let detail;
+        try {
+          detail = await extractFromPanel(page, link);
+          if (!detail?.name) throw new Error('Panel chua load');
+        } catch (panelErr) {
+          broadcast('log', { message: `  -> Panel loi, mo trang place...` });
+          await page.goto(link, { waitUntil: 'domcontentloaded', timeout: 45000 });
+          await sleep(1200);
+          detail = await extractPlaceDetails(page);
+          await page.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+          await sleep(1500);
+        }
+
         const inRadius = isWithinRadius(
           Number(detail.lat),
           Number(detail.lng),
@@ -428,16 +535,15 @@ const collectAndExtractStreaming = async (feedPage, detailPage, job, searchUrl, 
           if (onProgress) onProgress(job.results.length);
         }
 
-        // Tab 1: Cuộn để load link mới (song song với tab 2 đang xử lý)
         if (job.results.length < job.limit) {
-          await scrollFeed(feedPage);
+          await scrollFeed(page, 1200);
         }
       } catch (err) {
         broadcast('log', { message: `Khong the lay dia diem: ${err.message}` });
       }
     }
   }
-  
+
   if (job.results.length < job.limit) {
     broadcast('log', {
       message: `Chi lay duoc ${job.results.length}/${job.limit} dia diem trong ban kinh. Co the khong du dia diem trong khu vuc.`
@@ -511,9 +617,26 @@ const requireAuth = (req, res, next) => {
   return res.redirect('/login');
 };
 
+/** Xóa tất cả file xlsx/csv cũ trong output */
+const clearOutputFiles = async () => {
+  try {
+    const files = await fs.readdir(OUTPUT_DIR);
+    for (const f of files) {
+      if (f.endsWith('.xlsx') || f.endsWith('.csv')) {
+        await fs.unlink(path.join(OUTPUT_DIR, f)).catch(() => {});
+      }
+    }
+  } catch {
+    // ignore
+  }
+};
+
 const runJob = async (job) => {
   try {
     await fs.mkdir(OUTPUT_DIR, { recursive: true });
+
+    await clearOutputFiles();
+    broadcast('log', { message: 'Da xoa file ket qua lan truoc.' });
 
     job.state = 'running';
     broadcast('status', {
@@ -531,35 +654,29 @@ const runJob = async (job) => {
     const searchUrl = buildSearchUrl(job.keyword, job.centerLat, job.centerLng, job.radiusKm);
     broadcast('log', { message: `Dang mo: ${searchUrl}` });
 
-    // Tạo 2 tab: Tab 1 cho feed (cuộn), Tab 2 cho chi tiết (trích xuất)
-    const feedPage = await job.browser.newPage();
-    feedPage.setDefaultTimeout(60000);
-    job.page = feedPage; // Giữ reference cho compatibility
+    const page = await job.browser.newPage();
+    page.setDefaultTimeout(60000);
+    job.page = page;
 
-    const detailPage = await job.browser.newPage();
-    detailPage.setDefaultTimeout(60000);
-
-    await feedPage.goto(searchUrl, { waitUntil: 'domcontentloaded' });
+    await page.goto(searchUrl, { waitUntil: 'domcontentloaded' });
     await sleep(2000);
 
-    // Kiểm tra và giải CAPTCHA nếu có (chỉ cần trên tab feed)
     if (job.captchaApiKey) {
-      await detectAndSolveCaptcha(feedPage, job.captchaApiKey);
+      await detectAndSolveCaptcha(page, job.captchaApiKey);
     }
 
-    const hasFeed = await feedPage.$('div[role="feed"]');
+    const hasFeed = await page.$('div[role="feed"]');
 
     if (!hasFeed) {
       broadcast('log', { message: 'Khong thay danh sach. Thu lay thong tin tu dia diem dang mo...' });
       if (!job.cancelled) {
-        const detail = await extractPlaceDetails(feedPage);
+        const detail = await extractPlaceDetails(page);
         job.results.push(detail);
         broadcast('item', { index: 1, total: 1, data: detail });
       }
     } else {
       await collectAndExtractStreaming(
-        feedPage,
-        detailPage,
+        page,
         job,
         searchUrl,
         (count) => broadcast('status', { state: job.state, total: job.limit, count }),
@@ -757,6 +874,90 @@ app.get('/api/places', (req, res) => {
   });
 });
 
+let mapSearchBrowser = null;
+
+app.get('/api/google-maps-search', async (req, res) => {
+  const query = String(req.query.q || '').trim();
+  if (!query) {
+    return res.status(400).json({ error: 'Thieu tu khoa tim kiem.' });
+  }
+
+  let page = null;
+  try {
+    if (!mapSearchBrowser || !mapSearchBrowser.connected) {
+      mapSearchBrowser = await puppeteer.launch({
+        headless: 'new',
+        args: ['--no-sandbox', '--disable-setuid-sandbox'],
+        defaultViewport: { width: 800, height: 600 }
+      });
+    }
+    page = await mapSearchBrowser.newPage();
+    page.setDefaultTimeout(15000);
+
+    const searchUrl = `https://www.google.com/maps/search/${encodeURIComponent(query)}`;
+    await page.goto(searchUrl, { waitUntil: 'domcontentloaded' });
+    await sleep(2500);
+
+    const results = await page.evaluate(() => {
+      const links = Array.from(document.querySelectorAll('div[role="feed"] a[href*="/maps/place/"]'));
+      const seen = new Set();
+      return links
+        .slice(0, 12)
+        .map((a) => {
+          const href = a.href;
+          const at = href.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/);
+          const d = href.match(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/);
+          const lat = at ? at[1] : d ? d[1] : null;
+          const lon = at ? at[2] : d ? d[2] : null;
+          if (!lat || !lon) return null;
+          const key = `${lat}_${lon}`;
+          if (seen.has(key)) return null;
+          seen.add(key);
+          const name = (a.textContent || '').trim() || decodeURIComponent((href.match(/place\/([^/@]+)/) || [])[1] || '').replace(/\+/g, ' ');
+          return { display_name: name || `${lat}, ${lon}`, lat, lon, url: href };
+        })
+        .filter(Boolean);
+    });
+
+    await page.close();
+    return res.json({ results });
+  } catch (err) {
+    if (page) try { await page.close(); } catch {}
+    return res.status(500).json({ error: `Loi khi tim tren Google Maps: ${err.message}` });
+  }
+});
+
+app.get('/api/parse-map-link', async (req, res) => {
+  const urlParam = String(req.query.url || '').trim();
+  if (!urlParam) {
+    return res.status(400).json({ error: 'Thieu URL.' });
+  }
+
+  try {
+    let url = urlParam;
+    if (url.includes('maps.app.goo.gl') || url.includes('goo.gl/maps')) {
+      const r = await fetch(urlParam, { redirect: 'follow', headers: { 'User-Agent': 'gg-map-scraper/1.0' } });
+      url = r.url || urlParam;
+    }
+
+    const at = url.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/);
+    if (at) {
+      return res.json({ lat: Number(at[1]), lng: Number(at[2]) });
+    }
+    const d = url.match(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/);
+    if (d) {
+      return res.json({ lat: Number(d[1]), lng: Number(d[2]) });
+    }
+    const q = url.match(/[?&]q=(-?\d+\.\d+),(-?\d+\.\d+)/);
+    if (q) {
+      return res.json({ lat: Number(q[1]), lng: Number(q[2]) });
+    }
+    return res.status(400).json({ error: 'Khong tim thay toa do trong link.' });
+  } catch (err) {
+    return res.status(500).json({ error: 'Loi khi xu ly link.' });
+  }
+});
+
 app.get('/api/geocode', async (req, res) => {
   const query = String(req.query.q || '').trim();
   if (!query) {
@@ -764,26 +965,53 @@ app.get('/api/geocode', async (req, res) => {
   }
 
   try {
-    const url = new URL('https://nominatim.openstreetmap.org/search');
-    url.searchParams.set('format', 'json');
-    url.searchParams.set('q', query);
-    url.searchParams.set('limit', '5');
-    url.searchParams.set('addressdetails', '1');
-    url.searchParams.set('accept-language', 'vi');
+    const [nominatimRes, photonRes] = await Promise.allSettled([
+      (async () => {
+        const url = new URL('https://nominatim.openstreetmap.org/search');
+        url.searchParams.set('format', 'json');
+        url.searchParams.set('q', query);
+        url.searchParams.set('limit', '10');
+        url.searchParams.set('addressdetails', '1');
+        url.searchParams.set('accept-language', 'vi');
+        const r = await fetch(url, {
+          headers: { 'User-Agent': 'gg-map-scraper/1.0 (local)', 'Accept-Language': 'vi' }
+        });
+        if (!r.ok) return [];
+        const data = await r.json();
+        return Array.isArray(data) ? data.map((x) => ({ display_name: x.display_name, lat: x.lat, lon: x.lon })) : [];
+      })(),
+      (async () => {
+        const url = new URL('https://photon.komoot.io/api/');
+        url.searchParams.set('q', query);
+        url.searchParams.set('limit', '10');
+        url.searchParams.set('lang', 'vi');
+        const r = await fetch(url, { headers: { 'Accept-Language': 'vi' } });
+        if (!r.ok) return [];
+        const data = await r.json();
+        const features = data?.features || [];
+        return features.map((f) => {
+          const [lng, lat] = f.geometry?.coordinates || [0, 0];
+          const p = f.properties || {};
+          const parts = [p.name, p.street, p.housenumber, p.city, p.state, p.country].filter(Boolean);
+          const display_name = parts.join(', ');
+          return { display_name: display_name || p.name || `${lat}, ${lng}`, lat: String(lat), lon: String(lng) };
+        });
+      })()
+    ]);
 
-    const geoRes = await fetch(url, {
-      headers: {
-        'User-Agent': 'gg-map-scraper/1.0 (local)',
-        'Accept-Language': 'vi'
-      }
-    });
+    const nominatim = nominatimRes.status === 'fulfilled' ? nominatimRes.value : [];
+    const photon = photonRes.status === 'fulfilled' ? photonRes.value : [];
 
-    if (!geoRes.ok) {
-      return res.status(502).json({ error: 'Khong the tim vi tri.' });
+    const seen = new Set();
+    const merged = [];
+    for (const item of [...nominatim, ...photon]) {
+      const key = `${Number(item.lat).toFixed(5)}_${Number(item.lon).toFixed(5)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(item);
     }
 
-    const data = await geoRes.json();
-    return res.json({ results: Array.isArray(data) ? data : [] });
+    return res.json({ results: merged.slice(0, 15) });
   } catch (err) {
     return res.status(500).json({ error: 'Loi khi goi dich vu tim kiem.' });
   }

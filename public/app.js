@@ -15,6 +15,8 @@ const searchResults = $('searchResults');
 const locateBtn = $('locateBtn');
 const fitBtn = $('fitBtn');
 const clearCenterBtn = $('clearCenterBtn');
+const mapLinkInput = $('mapLinkInput');
+const applyMapLinkBtn = $('applyMapLinkBtn');
 const exportXlsx = $('exportXlsx');
 const exportCsv = $('exportCsv');
 const statusEl = $('status');
@@ -223,6 +225,15 @@ const updateRadiusCircle = () => {
     radiusCircle.setLatLng([lat, lng]);
     radiusCircle.setRadius(radiusMeters);
   }
+
+  fitMapToCircle();
+};
+
+const fitMapToCircle = () => {
+  if (!radiusCircle) return;
+  const bounds = radiusCircle.getBounds();
+  if (!bounds.isValid()) return;
+  map.fitBounds(bounds, { padding: [40, 40], maxZoom: 16 });
 };
 
 const syncCenterFromInputs = () => {
@@ -340,7 +351,9 @@ const renderSearchResults = (items) => {
 
 const runSearch = async (query) => {
   const searchId = ++activeSearchId;
-  const res = await fetch(`/api/geocode?q=${encodeURIComponent(query)}`);
+  appendLog('Dang tim tren Google Maps...');
+
+  const res = await fetch(`/api/google-maps-search?q=${encodeURIComponent(query)}`);
 
   if (res.status === 401) {
     window.location.href = '/login';
@@ -349,12 +362,18 @@ const runSearch = async (query) => {
 
   if (!res.ok) {
     clearSearchResults();
+    const data = await res.json().catch(() => ({}));
+    appendLog(data.error || 'Khong tim thay ket qua.');
     return;
   }
 
   const data = await res.json().catch(() => ({ results: [] }));
   if (searchId !== activeSearchId) return;
-  renderSearchResults(Array.isArray(data.results) ? data.results : []);
+  const items = Array.isArray(data.results) ? data.results : [];
+  if (items.length) {
+    appendLog(`Tim thay ${items.length} dia diem tren Google Maps.`);
+  }
+  renderSearchResults(items);
 };
 
 let centerInputTimer = null;
@@ -367,6 +386,9 @@ centerLngInput.addEventListener('input', () => {
   centerInputTimer = setTimeout(syncCenterFromInputs, 300);
 });
 radiusInput.addEventListener('input', () => {
+  updateRadiusCircle();
+});
+radiusInput.addEventListener('change', () => {
   updateRadiusCircle();
 });
 
@@ -431,8 +453,49 @@ fitBtn.addEventListener('click', () => {
 clearCenterBtn.addEventListener('click', () => {
   centerLatInput.value = '';
   centerLngInput.value = '';
+  mapLinkInput.value = '';
   clearCenter();
   updateRadiusCircle();
+});
+
+const applyMapLink = async () => {
+  const link = mapLinkInput.value.trim();
+  if (!link) return;
+
+  const url = `/api/parse-map-link?url=${encodeURIComponent(link)}`;
+  const res = await fetch(url);
+
+  if (res.status === 401) {
+    window.location.href = '/login';
+    return;
+  }
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    appendLog(data.error || 'Khong the lay toa do tu link.');
+    return;
+  }
+
+  const lat = Number(data.lat);
+  const lng = Number(data.lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+    appendLog('Khong tim thay toa do hop le trong link.');
+    return;
+  }
+
+  centerLatInput.value = lat.toFixed(6);
+  centerLngInput.value = lng.toFixed(6);
+  setCenter(lat, lng, { updateInputs: false, fly: true });
+  map.setView([lat, lng], 15);
+  appendLog(`Da ap dung toa do tu link: ${lat.toFixed(6)}, ${lng.toFixed(6)}`);
+};
+
+applyMapLinkBtn?.addEventListener('click', applyMapLink);
+mapLinkInput?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    applyMapLink();
+  }
 });
 
 startBtn.addEventListener('click', async () => {

@@ -55,6 +55,13 @@
               <span>Ban kinh (km)</span>
               <input id="radiusKm" type="number" step="0.1" placeholder="5" />
             </label>
+            <label class="field" style="grid-column: 1 / -1;">
+              <span>Hoac dan link Google Maps</span>
+              <div style="display: flex; gap: 8px; align-items: center;">
+                <input id="mapLinkInput" type="text" placeholder="https://maps.app.goo.gl/... hoac https://www.google.com/maps/place/..." style="flex: 1;" />
+                <button id="applyMapLinkBtn" type="button" class="btn ghost small">Ap dung</button>
+              </div>
+            </label>
             <label class="field checkbox">
               <input id="headful" type="checkbox" checked />
               <span>Mo trinh duyet (de xu ly CAPTCHA)</span>
@@ -96,7 +103,7 @@
           </div>
           <div class="map-controls">
             <div class="search-box">
-              <input id="mapSearch" type="text" placeholder="Tim vi tri (dia chi, quan, phuong...)" />
+              <input id="mapSearch" type="text" placeholder="Tim vi tri bang Google Maps (dia chi, quan, phuong...)" />
               <div id="searchResults" class="search-results"></div>
             </div>
             <button id="locateBtn" class="btn ghost">Lay vi tri hien tai</button>
