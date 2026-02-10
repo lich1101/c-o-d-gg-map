@@ -6,8 +6,7 @@
     <title>GG Map Scraper</title>
     <link
       rel="stylesheet"
-      href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
-      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+      href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css"
       crossorigin=""
     />
     <link rel="stylesheet" href="/static/styles.css" />
@@ -35,41 +34,65 @@
         <section class="panel form-panel">
           <div class="panel-title">Thong tin tim kiem</div>
           <div class="form-grid">
-            <label class="field">
+            <label class="field field-full">
               <span>Tu khoa</span>
-              <input id="keyword" type="text" placeholder="Vi du: quan bia Ha Noi" />
+              <input id="keyword" type="text" placeholder="VD: quan cafe, nha hang" />
             </label>
-            <label class="field">
-              <span>So luong can lay</span>
-              <input id="limit" type="number" min="1" step="1" value="30" />
-            </label>
-            <label class="field">
-              <span>Toa do tam (Lat)</span>
-              <input id="centerLat" type="number" step="0.000001" placeholder="21.028511" />
-            </label>
-            <label class="field">
-              <span>Toa do tam (Lng)</span>
-              <input id="centerLng" type="number" step="0.000001" placeholder="105.804817" />
-            </label>
-            <label class="field">
-              <span>Ban kinh (km)</span>
-              <input id="radiusKm" type="number" step="0.1" placeholder="5" />
-            </label>
-            <label class="field" style="grid-column: 1 / -1;">
-              <span>Hoac dan link Google Maps</span>
-              <div style="display: flex; gap: 8px; align-items: center;">
-                <input id="mapLinkInput" type="text" placeholder="https://maps.app.goo.gl/... hoac https://www.google.com/maps/place/..." style="flex: 1;" />
+            <div class="field-row">
+              <label class="field" id="limitFieldWrap">
+                <span>So luong</span>
+                <input id="limit" type="number" min="1" step="1" value="30" />
+              </label>
+              <label class="field">
+                <span>So tab song song</span>
+                <input id="parallelTabs" type="number" min="1" max="8" step="1" value="1" />
+              </label>
+              <label class="field checkbox">
+                <input id="limitUnlimited" type="checkbox" />
+                <span>Khong gioi han</span>
+              </label>
+            </div>
+
+            <div class="form-tabs" role="tablist">
+              <button type="button" class="form-tab" id="tabByPlace" role="tab" aria-selected="false">Tim theo vung</button>
+              <button type="button" class="form-tab active" id="tabByCircle" role="tab" aria-selected="true">Tim theo hinh tron</button>
+            </div>
+            <input type="radio" name="regionMode" value="place" id="regionModePlace" class="sr-only" />
+            <input type="radio" name="regionMode" value="center" id="regionModeCenter" class="sr-only" checked />
+
+            <div id="regionPlaceWrap" class="region-tab-panel region-fields" style="display: none;">
+              <label class="field" id="adminProvinceWrap"><span>Tinh/Thanh</span><select id="adminProvince" class="admin-select" disabled><option value="">Dang tai...</option></select><span class="select-loading" aria-hidden="true"></span></label>
+              <label class="field" id="adminWardWrap"><span>Phuong/Xa</span><select id="adminWard" class="admin-select" disabled><option value="">-- Chon tinh truoc --</option></select><span class="select-loading" aria-hidden="true"></span></label>
+              <div class="field field-full place-apply-row">
+                <div class="search-box place-input-wrap">
+                  <input id="placeNameInput" type="text" placeholder="Hoac go dia danh..." />
+                  <div id="placeSearchResults" class="search-results" style="max-height: 180px;"></div>
+                </div>
+                <button id="applyPlaceBtn" type="button" class="btn primary small">Lay vung</button>
+              </div>
+            </div>
+
+            <div id="regionCenterWrap" class="region-tab-panel region-fields">
+              <label class="field"><span>Lat</span><input id="centerLat" type="number" step="0.000001" placeholder="21.03" /></label>
+              <label class="field"><span>Lng</span><input id="centerLng" type="number" step="0.000001" placeholder="105.80" /></label>
+              <label class="field"><span>Ban kinh (km)</span><input id="radiusKm" type="number" step="0.1" placeholder="5" /></label>
+            </div>
+
+            <div class="field field-full form-section-label opts-label">Tuy chon</div>
+            <label class="field field-full">
+              <span>Link Google Maps</span>
+              <div class="input-with-btn">
+                <input id="mapLinkInput" type="text" placeholder="Dan link de lay toa do" />
                 <button id="applyMapLinkBtn" type="button" class="btn ghost small">Ap dung</button>
               </div>
             </label>
-            <label class="field checkbox">
+            <label class="field checkbox field-full">
               <input id="headful" type="checkbox" checked />
-              <span>Mo trinh duyet (de xu ly CAPTCHA)</span>
+              <span>Mo trinh duyet (CAPTCHA)</span>
             </label>
-            <label class="field">
+            <label class="field field-full">
               <span>2Captcha API Key</span>
-              <input id="captchaApiKey" type="text" placeholder="Nhap API key cua 2captcha (de tu dong giai CAPTCHA)" autocomplete="off" />
-              <small style="color: #5d5a55; font-size: 0.85em; display: block; margin-top: 4px;">De trong neu khong muon tu dong giai CAPTCHA. Key lay tai 2captcha.com</small>
+              <input id="captchaApiKey" type="text" placeholder="Tu dong giai CAPTCHA (de trong neu khong dung)" autocomplete="off" />
             </label>
           </div>
 
@@ -101,7 +124,7 @@
               <div class="status-meta"><span id="count">0</span>/<span id="total">0</span></div>
             </div>
           </div>
-          <div class="map-controls">
+          <div id="mapCenterControls" class="map-controls">
             <div class="search-box">
               <input id="mapSearch" type="text" placeholder="Tim vi tri bang Google Maps (dia chi, quan, phuong...)" />
               <div id="searchResults" class="search-results"></div>
@@ -111,7 +134,7 @@
             <button id="clearCenterBtn" class="btn ghost">Xoa toa do tam</button>
           </div>
           <div id="map" class="map"></div>
-          <div class="map-note">Tim vi tri hoac click vao ban do de chon toa do tam. Keo diem de dieu chinh nhanh.</div>
+          <div id="mapCenterNote" class="map-note">Tim vi tri hoac click vao ban do de chon toa do tam. Keo diem de dieu chinh nhanh.</div>
         </section>
       </section>
 
@@ -140,11 +163,8 @@
       </section>
     </main>
 
-    <script
-      src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
-      integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
-      crossorigin=""
-    ></script>
+    <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js" crossorigin=""></script>
+    <script src="https://unpkg.com/@turf/turf@6.5.0/turf.min.js" crossorigin=""></script>
     <script src="/static/app.js" defer></script>
   </body>
 </html>

@@ -8,6 +8,10 @@ import dotenv from 'dotenv';
 import puppeteer from 'puppeteer-extra';
 import StealthPlugin from 'puppeteer-extra-plugin-stealth';
 import xlsx from 'xlsx';
+import intersect from '@turf/intersect';
+import union from '@turf/union';
+import { polygon as turfPolygon, multiPolygon as turfMultiPolygon, featureCollection } from '@turf/helpers';
+import * as topojson from 'topojson-client';
 import * as twocaptcha from './twocaptcha.js';
 
 puppeteer.use(StealthPlugin());
@@ -187,7 +191,116 @@ const radiusToZoom = (radiusKm) => {
   return 9;
 };
 
-const buildSearchUrl = (keyword, centerLat, centerLng, radiusKm) => {
+/** Kích thước 1 tile ở zoom 15 (độ): 360 / 2^15 (Web Mercator). */
+const TILE_DEG_ZOOM15 = 360 / Math.pow(2, 15);
+
+/** Lấy bbox [minLng, minLat, maxLng, maxLat] từ boundary GeoJSON. */
+function getBoundaryBbox(boundary) {
+  if (!boundary?.coordinates) return null;
+  let minLng = Infinity, maxLng = -Infinity, minLat = Infinity, maxLat = -Infinity;
+  const scan = (coords) => {
+    if (Array.isArray(coords[0]) && typeof coords[0][0] === 'number') {
+      coords.forEach((c) => { minLng = Math.min(minLng, c[0]); maxLng = Math.max(maxLng, c[0]); minLat = Math.min(minLat, c[1]); maxLat = Math.max(maxLat, c[1]); });
+    } else if (Array.isArray(coords[0])) {
+      coords.forEach(scan);
+    }
+  };
+  if (boundary.type === 'Polygon') scan(boundary.coordinates[0]);
+  else if (boundary.type === 'MultiPolygon') boundary.coordinates.forEach((p) => scan(p[0]));
+  if (!Number.isFinite(minLng)) return null;
+  return { minLng, minLat, maxLng, maxLat };
+}
+
+/**
+ * Chia vùng boundary thành các ô hình chữ nhật theo kích thước tile zoom 15.
+ * Chỉ giữ ô giao với boundary. Mỗi ô trả về { centerLat, centerLng, radiusKm } để quét.
+ * Thứ tự trả về: từ trên xuống dưới (Bắc -> Nam), trong mỗi hàng từ trái qua phải (Tây -> Đông).
+ */
+function boundaryToTiledCells(boundary, zoom = 15) {
+  if (!boundary?.coordinates || (boundary.type !== 'Polygon' && boundary.type !== 'MultiPolygon')) return [];
+  const bbox = getBoundaryBbox(boundary);
+  if (!bbox) return [];
+  const tileDeg = zoom === 15 ? TILE_DEG_ZOOM15 : 360 / Math.pow(2, zoom);
+  const { minLng, minLat, maxLng, maxLat } = bbox;
+  const boundaryFeature =
+    boundary.type === 'Polygon'
+      ? turfPolygon(boundary.coordinates)
+      : turfMultiPolygon(boundary.coordinates);
+  const cells = [];
+  for (let i = Math.floor(minLng / tileDeg) * tileDeg; i < maxLng; i += tileDeg) {
+    for (let j = Math.floor(minLat / tileDeg) * tileDeg; j < maxLat; j += tileDeg) {
+      const cellMinLng = i;
+      const cellMinLat = j;
+      const cellMaxLng = i + tileDeg;
+      const cellMaxLat = j + tileDeg;
+      const ring = [
+        [cellMinLng, cellMinLat],
+        [cellMaxLng, cellMinLat],
+        [cellMaxLng, cellMaxLat],
+        [cellMinLng, cellMaxLat],
+        [cellMinLng, cellMinLat]
+      ];
+      const cellPoly = turfPolygon([ring]);
+      try {
+        const inter = intersect(featureCollection([cellPoly, boundaryFeature]));
+        if (inter && inter.geometry) {
+          const centerLat = (cellMinLat + cellMaxLat) / 2;
+          const centerLng = (cellMinLng + cellMaxLng) / 2;
+          const radiusKm = Math.ceil(haversineDistanceKm(centerLat, centerLng, cellMinLat, cellMinLng)) || 1;
+          cells.push({
+            centerLat,
+            centerLng,
+            radiusKm: Math.max(1, radiusKm),
+            minLat: cellMinLat,
+            minLng: cellMinLng,
+            maxLat: cellMaxLat,
+            maxLng: cellMaxLng
+          });
+        }
+      } catch (_) {}
+    }
+  }
+  // Sắp xếp: hàng trên (lat lớn hơn) trước, trong hàng sort theo lng tăng dần (trái sang phải)
+  cells.sort((a, b) => {
+    if (Math.abs(a.centerLat - b.centerLat) > 1e-9) return b.centerLat - a.centerLat;
+    return a.centerLng - b.centerLng;
+  });
+  return cells;
+}
+
+/**
+ * Chia hình tròn (centerLat, centerLng, radiusKm) thành các ô chữ nhật zoom 15.
+ * Thực chất: biến hình tròn thành 1 Polygon (turf.circle) rồi tái sử dụng boundaryToTiledCells,
+ * nên tâm ô và thứ tự quét giống hệt chế độ vẽ theo boundary.
+ */
+function circleToTiledCells(centerLat, centerLng, radiusKm, zoom = 15) {
+  if (!Number.isFinite(centerLat) || !Number.isFinite(centerLng) || !Number.isFinite(radiusKm) || radiusKm <= 0) {
+    return [];
+  }
+  // Tạo polygon hình tròn khoảng 64 đỉnh cho mượt.
+  const circleGeom = turf.circle([centerLng, centerLat], radiusKm, { units: 'kilometers', steps: 64 }).geometry;
+  // boundaryToTiledCells nhận geometry, nên dùng trực tiếp geometry này.
+  const baseCells = boundaryToTiledCells(circleGeom, zoom);
+  // Vì boundaryToTiledCells đã thêm min/max, chỉ cần trả về.
+  return baseCells;
+}
+
+/** Lấy center và radius (km) từ boundary GeoJSON để dùng cho search URL (1 ô tổng). */
+function boundaryToCenterAndRadius(boundary) {
+  const bbox = getBoundaryBbox(boundary);
+  if (!bbox) return null;
+  const { minLng, minLat, maxLng, maxLat } = bbox;
+  const centerLat = (minLat + maxLat) / 2;
+  const centerLng = (minLng + maxLng) / 2;
+  const radiusKm = Math.ceil(haversineDistanceKm(centerLat, centerLng, minLat, minLng) * 1.2);
+  return { centerLat, centerLng, radiusKm: Math.max(1, radiusKm) };
+}
+
+const buildSearchUrl = (keyword, centerLat, centerLng, radiusKm, boundary) => {
+  if (boundary) {
+    const cr = boundaryToCenterAndRadius(boundary);
+    if (cr) return buildSearchUrl(keyword, cr.centerLat, cr.centerLng, cr.radiusKm, null);
+  }
   if (Number.isFinite(centerLat) && Number.isFinite(centerLng)) {
     const zoom = radiusToZoom(radiusKm);
     return `https://www.google.com/maps/search/${encodeURIComponent(keyword)}/@${centerLat},${centerLng},${zoom}z`;
@@ -226,10 +339,21 @@ const extractPlaceInfoFromDOM = async (page) => {
   ]);
 
   const reviewCount = await page.evaluate(() => {
+    let out = '';
     const btn = document.querySelector('button[jsaction*="pane.reviewChart"]');
-    const text = btn?.textContent || '';
-    const m = text.replace(/\s+/g, ' ').match(/(\d+[\d\.\,]*)/);
-    return m ? m[1] : '';
+    if (btn) {
+      const m = (btn.textContent || '').replace(/\s+/g, ' ').match(/(\d+[\d\.\,]*)/);
+      if (m) return m[1];
+    }
+    const ratingBlock = document.querySelector('div.F7nice, [class*="fontBodyMedium"]');
+    const blockText = ratingBlock?.textContent || '';
+    const inParen = blockText.match(/\((\d+[\d\,\.]*)\)/);
+    if (inParen) return inParen[1].replace(/,/g, '');
+    const ariaEl = document.querySelector('[aria-label*="đánh giá"], [aria-label*="review"]');
+    const aria = ariaEl?.getAttribute('aria-label') || '';
+    const fromAria = aria.match(/(?:dựa trên|based on)\s*(\d+)/i) || aria.match(/(\d+)\s*(?:đánh giá|reviews?)/i);
+    if (fromAria) return fromAria[1];
+    return out;
   });
 
   const info = await page.evaluate(() => {
@@ -427,126 +551,133 @@ const scrollFeed = async (page, waitMs = 1800) => {
 };
 
 /**
- * Luồng 1 tab: Click item trong danh sách → Panel overlay mở → Trích xuất (không chuyển trang)
+ * Luồng 1 tab: Đầu tiên CHỈ cuộn để nạp toàn bộ danh sách, sau đó mới click từng item để trích xuất.
+ * Như vậy, mọi điểm lấy ra đều xuất phát từ danh sách của vùng/hình chữ nhật hiện tại, tránh "lan" sang vùng khác.
  */
 const collectAndExtractStreaming = async (page, job, searchUrl, onProgress, isCancelled) => {
   const visitedLinks = new Set();
-  let stuckCount = 0;
+  const hasBoundary = job.boundary && job.boundary.coordinates;
   const hasRadiusFilter =
+    !hasBoundary &&
     Number.isFinite(job.centerLat) &&
     Number.isFinite(job.centerLng) &&
     Number.isFinite(job.radiusKm) &&
     job.radiusKm > 0;
 
   broadcast('log', {
-    message: hasRadiusFilter
-      ? `1 tab: Click + trich xuat tu panel (loc theo ban kinh ${job.radiusKm}km)...`
-      : '1 tab: Click + trich xuat tu panel...'
+    message: hasBoundary
+      ? '1 tab: Cuon het danh sach + trich xuat (loc theo bien gioi vung)...'
+      : hasRadiusFilter
+        ? `1 tab: Cuon het danh sach + trich xuat (loc theo ban kinh ${job.radiusKm}km)...`
+        : '1 tab: Cuon het danh sach + trich xuat...'
   });
 
-  await page.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
-  await sleep(2500);
-
-  if (job.captchaApiKey) {
-    await detectAndSolveCaptcha(page, job.captchaApiKey);
-  }
-
-  await scrollFeed(page, 2000);
-  await scrollFeed(page, 2000);
-
-  while (job.results.length < job.limit && stuckCount < 16) {
-    if (isCancelled()) break;
-
-    let links = await getLinksFromFeed(page);
-    let newLinks = links.filter((l) => !visitedLinks.has(l));
-
-    if (newLinks.length === 0) {
-      const atEnd = await hasReachedEndOfList(page);
-      if (atEnd) {
-        broadcast('log', { message: 'Da xem het danh sach. Dung cuon.' });
+  // Giai doan 1: CHI cuon feed cho den khi khong tai them duoc dia diem nao nua (hoac gap thong bao het danh sach).
+  let lastCount = 0;
+  let stableRounds = 0;
+  for (let round = 0; round < 40; round++) {
+    if (isCancelled() || job.cancelled || job.results.length >= job.limit) break;
+    const links = await getLinksFromFeed(page);
+    const count = links.length;
+    const atEnd = await hasReachedEndOfList(page);
+    broadcast('log', { message: `Dang cuon danh sach... hien co ${count} dia diem trong feed.` });
+    if (atEnd) {
+      broadcast('log', { message: 'Google Maps thong bao da het danh sach trong feed.' });
+      break;
+    }
+    if (count <= lastCount) {
+      stableRounds += 1;
+      if (stableRounds >= 3) {
+        broadcast('log', { message: 'Cuon nhieu lan nhung khong co dia diem moi. Dung cuon.' });
         break;
       }
-      broadcast('log', { message: 'Cuon de tai them dia diem...' });
-      for (let i = 0; i < 6; i++) {
-        await scrollFeed(page, 2500);
-      }
-      links = await getLinksFromFeed(page);
-      newLinks = links.filter((l) => !visitedLinks.has(l));
-      if (newLinks.length === 0) {
-        const atEndAgain = await hasReachedEndOfList(page);
-        if (atEndAgain) {
-          broadcast('log', { message: 'Da xem het danh sach. Dung cuon.' });
-          break;
-        }
-        stuckCount += 1;
-        if (stuckCount >= 6) {
-          broadcast('log', { message: 'Khong tim thay them dia diem moi. Dung lai.' });
-        }
-        continue;
-      }
+    } else {
+      stableRounds = 0;
+      lastCount = count;
     }
+    await scrollFeed(page, 2200);
+  }
 
-    stuckCount = 0;
+  // Giai doan 2: CHI click vao cac item trong danh sach da duoc cuon day du.
+  const allLinks = await getLinksFromFeed(page);
+  if (!allLinks.length) {
+    const totalLabelEmpty = job.unlimited ? '∞' : job.limit;
+    const regionLabelEmpty = hasBoundary ? 'bien gioi vung' : 'ban kinh';
+    broadcast('log', {
+      message: `Khong tim thay dia diem nao trong ${regionLabelEmpty} sau khi cuon. 0/${totalLabelEmpty} duoc lay.`
+    });
+    return;
+  }
 
-    for (const link of newLinks) {
-      if (job.cancelled) break;
-      if (job.results.length >= job.limit) break;
+  const totalLabel = job.unlimited ? '∞' : job.limit;
 
-      visitedLinks.add(link);
-      broadcast('log', {
-        message: `[${job.results.length + 1}/${job.limit}] Trich xuat (${visitedLinks.size} da xem)...`
-      });
+  for (const link of allLinks) {
+    if (job.cancelled || isCancelled()) break;
+    if (job.results.length >= job.limit) break;
 
+    if (visitedLinks.has(link)) continue;
+    visitedLinks.add(link);
+
+    try {
+      await clickFeedItemByHref(page, link);
+      await sleep(1600);
+
+      if (job.captchaApiKey) {
+        await detectAndSolveCaptcha(page, job.captchaApiKey);
+      }
+
+      let detail;
       try {
-        await clickFeedItemByHref(page, link);
-        await sleep(1600);
+        detail = await extractFromPanel(page, link);
+        if (!detail?.name) throw new Error('Panel chua load');
+      } catch (panelErr) {
+        broadcast('log', { message: `  -> Panel loi, mo trang place...` });
+        await page.goto(link, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        await sleep(1200);
+        detail = await extractPlaceDetails(page);
+        await page.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        await sleep(1500);
+      }
 
-        if (job.captchaApiKey) {
-          await detectAndSolveCaptcha(page, job.captchaApiKey);
-        }
-
-        let detail;
-        try {
-          detail = await extractFromPanel(page, link);
-          if (!detail?.name) throw new Error('Panel chua load');
-        } catch (panelErr) {
-          broadcast('log', { message: `  -> Panel loi, mo trang place...` });
-          await page.goto(link, { waitUntil: 'domcontentloaded', timeout: 45000 });
-          await sleep(1200);
-          detail = await extractPlaceDetails(page);
-          await page.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
-          await sleep(1500);
-        }
-
-        const inRadius = isWithinRadius(
-          Number(detail.lat),
-          Number(detail.lng),
-          job.centerLat,
-          job.centerLng,
-          job.radiusKm
-        );
-
-        if (!inRadius) {
-          broadcast('log', { message: `  -> Bo qua (nam ngoai ban kinh ${job.radiusKm}km)` });
+      let inside = true;
+      if (hasBoundary) {
+        inside = isWithinBoundary(Number(detail.lat), Number(detail.lng), job.boundary);
+      } else if (hasRadiusFilter) {
+        inside = isWithinRadius(Number(detail.lat), Number(detail.lng), job.centerLat, job.centerLng, job.radiusKm);
+      }
+      if (!inside) {
+        broadcast('log', {
+          message: hasBoundary
+            ? '  -> Bo qua (nam ngoai bien gioi vung).'
+            : `  -> Bo qua (nam ngoai ban kinh ${job.radiusKm}km).`
+        });
+      } else {
+        const key = `${Number(detail.lat).toFixed(5)}|${Number(detail.lng).toFixed(5)}|${(detail.name || '').slice(0, 80)}`;
+        if (job.seenKeys && job.seenKeys.has(key)) {
+          if (job.skippedDuplicates !== undefined) job.skippedDuplicates++;
+          broadcast('log', { message: '  -> Trung (trong hoac giua cac o), bo qua.' });
         } else {
+          if (job.seenKeys) job.seenKeys.add(key);
           job.results.push(detail);
-          broadcast('item', { index: job.results.length, total: job.limit, data: detail });
-          broadcast('status', { state: job.state, total: job.limit, count: job.results.length });
+          const displayTotal = job.unlimited ? 0 : job.limit;
+          broadcast('log', {
+            message: `[${job.results.length}/${totalLabel}] Trich xuat (tab dang lam tren danh sach da cuon)...`
+          });
+          broadcast('item', { index: job.results.length, total: displayTotal, data: detail });
+          broadcast('status', { state: job.state, total: displayTotal, count: job.results.length });
           if (onProgress) onProgress(job.results.length);
         }
-
-        if (job.results.length < job.limit) {
-          await scrollFeed(page, 1200);
-        }
-      } catch (err) {
-        broadcast('log', { message: `Khong the lay dia diem: ${err.message}` });
       }
+    } catch (err) {
+      broadcast('log', { message: `Khong the lay dia diem: ${err.message}` });
     }
   }
 
   if (job.results.length < job.limit) {
+    const totalLabelEnd = job.unlimited ? '∞' : job.limit;
+    const regionLabel = hasBoundary ? 'bien gioi vung' : 'ban kinh';
     broadcast('log', {
-      message: `Chi lay duoc ${job.results.length}/${job.limit} dia diem trong ban kinh. Co the khong du dia diem trong khu vuc.`
+      message: `Chi lay duoc ${job.results.length}/${totalLabelEnd} dia diem trong ${regionLabel}. Co the khong du dia diem trong khu vuc.`
     });
   }
 };
@@ -642,61 +773,154 @@ const runJob = async (job) => {
     broadcast('status', {
       state: job.state,
       keyword: job.keyword,
-      total: job.limit,
+      total: job.unlimited ? 0 : job.limit,
       count: 0
     });
+    broadcast('log', { message: 'Dang khoi dong trinh duyet...' });
 
     job.browser = await puppeteer.launch({
       headless: job.headful ? false : 'new',
       defaultViewport: { width: 1280, height: 800 }
     });
 
-    const searchUrl = buildSearchUrl(job.keyword, job.centerLat, job.centerLng, job.radiusKm);
-    broadcast('log', { message: `Dang mo: ${searchUrl}` });
+    // Puppeteer thường mở sẵn 1 tab about:blank ban đầu. Đóng nó đi để tránh tab trống bị giữ lại.
+    try {
+      const initialPages = await job.browser.pages();
+      for (const p of initialPages) {
+        const url = p.url();
+        if (!url || url === 'about:blank') {
+          try {
+            await p.close();
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
 
-    const page = await job.browser.newPage();
-    page.setDefaultTimeout(60000);
-    job.page = page;
-
-    await page.goto(searchUrl, { waitUntil: 'domcontentloaded' });
-    await sleep(2000);
-
-    if (job.captchaApiKey) {
-      await detectAndSolveCaptcha(page, job.captchaApiKey);
-    }
-
-    const hasFeed = await page.$('div[role="feed"]');
-
-    if (!hasFeed) {
-      broadcast('log', { message: 'Khong thay danh sach. Thu lay thong tin tu dia diem dang mo...' });
-      if (!job.cancelled) {
-        const detail = await extractPlaceDetails(page);
-        job.results.push(detail);
-        broadcast('item', { index: 1, total: 1, data: detail });
+    const hasBoundary = job.boundary && job.boundary.coordinates;
+    const defaultRadiusKm = Number.isFinite(job.radiusKm) && job.radiusKm > 0 ? job.radiusKm : 10;
+    let cells;
+    if (hasBoundary) {
+      cells = boundaryToTiledCells(job.boundary, 15);
+    } else if (Number.isFinite(job.centerLat) && Number.isFinite(job.centerLng) && Number.isFinite(job.radiusKm) && job.radiusKm > 0) {
+      // Chế độ hình tròn: chia thành nhiều ô chữ nhật zoom 15, quét từ trên xuống dưới, trái sang phải.
+      cells = circleToTiledCells(job.centerLat, job.centerLng, job.radiusKm, 15);
+      if (!cells.length) {
+        cells = [{ centerLat: job.centerLat, centerLng: job.centerLng, radiusKm: defaultRadiusKm }];
       }
     } else {
-      await collectAndExtractStreaming(
-        page,
-        job,
-        searchUrl,
-        (count) => broadcast('status', { state: job.state, total: job.limit, count }),
-        () => job.cancelled
-      );
+      cells = [{ centerLat: job.centerLat, centerLng: job.centerLng, radiusKm: defaultRadiusKm }];
     }
+    job.seenKeys = new Set();
+    job.skippedDuplicates = 0;
+    const maxParallel = Math.max(1, Math.min(Number.isFinite(job.parallelTabs) ? job.parallelTabs : 1, 8));
+    const onProgress = (count) => broadcast('status', { state: job.state, total: job.unlimited ? 0 : job.limit, count });
+    const isCancelled = () => job.cancelled;
+
+    if (hasBoundary) {
+      if (cells.length === 0) {
+        broadcast('log', { message: 'Khong co o nao trong bien gioi. Kiem tra lai vung tim kiem.' });
+      } else {
+        broadcast('log', {
+          message: `Vung chia ${cells.length} o (zoom 15). Dang quet voi toi da ${maxParallel} tab song song.`
+        });
+      }
+    } else if (Number.isFinite(job.centerLat) && Number.isFinite(job.centerLng) && Number.isFinite(job.radiusKm) && job.radiusKm > 0) {
+      broadcast('log', {
+        message: `Hinh tron tam (${job.centerLat.toFixed(5)}, ${job.centerLng.toFixed(5)}), R=${job.radiusKm}km duoc chia thanh ${cells.length} o (zoom 15). Dang quet voi toi da ${maxParallel} tab song song.`
+      });
+    } else {
+      broadcast('log', { message: `Dang quet voi toi da ${maxParallel} tab song song.` });
+    }
+
+    // Gui thong tin grid o cho frontend ve ve len ban do (chi gui bbox va index).
+    try {
+      const gridPayload = cells.map((c, idx) => ({
+        index: idx + 1,
+        minLat: c.minLat,
+        minLng: c.minLng,
+        maxLat: c.maxLat,
+        maxLng: c.maxLng
+      }));
+      broadcast('grid', { cells: gridPayload });
+    } catch (_) {}
+
+    const totalCells = cells.length;
+    let nextCellIndex = 0;
+
+    const runWorker = async (workerId) => {
+      while (!job.cancelled && job.results.length < job.limit && nextCellIndex < totalCells) {
+        const cellIndex = nextCellIndex++;
+        const cell = cells[cellIndex];
+        const searchUrl = buildSearchUrl(job.keyword, cell.centerLat, cell.centerLng, cell.radiusKm, null);
+
+        let page;
+        try {
+          page = await job.browser.newPage();
+          page.setDefaultTimeout(60000);
+          if (!job.page) job.page = page; // giữ tham chiếu 1 page đầu tiên
+
+          broadcast('log', {
+            message: `Tab ${workerId + 1}: dang quet o ${cellIndex + 1}/${totalCells}...`
+          });
+
+          await page.goto(searchUrl, { waitUntil: 'domcontentloaded' });
+          await sleep(2000);
+
+          if (job.captchaApiKey) {
+            await detectAndSolveCaptcha(page, job.captchaApiKey);
+          }
+
+          const hasFeed = await page.$('div[role="feed"]');
+          if (!hasFeed) {
+            if (!job.cancelled && job.results.length < job.limit) {
+              const detail = await extractPlaceDetails(page);
+              if (detail?.name) {
+                const key = `${Number(detail.lat).toFixed(5)}|${Number(detail.lng).toFixed(5)}|${(detail.name || '').slice(0, 80)}`;
+                if (!job.seenKeys.has(key)) {
+                  job.seenKeys.add(key);
+                  job.results.push(detail);
+                  broadcast('item', { index: job.results.length, total: job.unlimited ? 0 : job.limit, data: detail });
+                  broadcast('status', { state: job.state, total: job.unlimited ? 0 : job.limit, count: job.results.length });
+                } else if (job.skippedDuplicates !== undefined) job.skippedDuplicates++;
+              }
+            }
+          } else {
+            await collectAndExtractStreaming(page, job, searchUrl, onProgress, isCancelled);
+          }
+        } catch (err) {
+          broadcast('log', { message: `Tab ${workerId + 1}: loi khi quet o ${cellIndex + 1}: ${err.message}` });
+        } finally {
+          if (page) {
+            try {
+              await page.close();
+            } catch (_) {}
+          }
+        }
+      }
+    };
+
+    const workerCount = Math.min(maxParallel, Math.max(1, totalCells));
+    const workers = [];
+    for (let i = 0; i < workerCount; i++) {
+      workers.push(runWorker(i));
+    }
+    await Promise.all(workers);
 
     if (job.cancelled) {
       job.state = 'cancelled';
-      broadcast('status', { state: job.state, total: job.limit, count: job.results.length });
+      broadcast('status', { state: job.state, total: job.unlimited ? 0 : job.limit, count: job.results.length });
       broadcast('done', { cancelled: true });
       return;
     }
 
     if (!job.results.length) {
       job.state = 'done';
+      if (job.skippedDuplicates > 0) broadcast('log', { message: `Da bo qua ${job.skippedDuplicates} diem trung (trong va giua cac o).` });
       broadcast('done', { cancelled: false, empty: true });
       return;
     }
 
+    if (job.skippedDuplicates > 0) broadcast('log', { message: `Da bo qua ${job.skippedDuplicates} diem trung (trong va giua cac o).` });
     const stamp = nowStamp();
     const xlsxPath = path.join(OUTPUT_DIR, `places-${stamp}.xlsx`);
     const csvPath = path.join(OUTPUT_DIR, `places-${stamp}.csv`);
@@ -787,7 +1011,9 @@ app.post('/api/start', async (req, res) => {
   }
 
   const keyword = String(req.body?.keyword || '').trim();
-  const limit = Number.parseInt(req.body?.limit, 10);
+  const limitParam = Number.parseInt(req.body?.limit, 10);
+  const unlimited = limitParam === 0;
+  const limit = unlimited ? Number.MAX_SAFE_INTEGER : limitParam;
   const headful = Boolean(req.body?.headful);
   const captchaApiKey =
     String(req.body?.captchaApiKey || '').trim() ||
@@ -796,12 +1022,20 @@ app.post('/api/start', async (req, res) => {
   const centerLat = Number.parseFloat(req.body?.centerLat);
   const centerLng = Number.parseFloat(req.body?.centerLng);
   const radiusKm = Number.parseFloat(req.body?.radiusKm);
+  const parallelTabsParam = Number.parseInt(req.body?.parallelTabs, 10);
+  const parallelTabs = Number.isFinite(parallelTabsParam) && parallelTabsParam > 0 ? parallelTabsParam : 1;
+  const boundary = req.body?.boundary && (req.body.boundary.type === 'Polygon' || req.body.boundary.type === 'MultiPolygon') && req.body.boundary.coordinates
+    ? req.body.boundary
+    : null;
 
-  if (!keyword || !Number.isFinite(limit) || limit <= 0) {
+  if (!keyword) {
     return res.status(400).json({ error: 'Du lieu nhap khong hop le.' });
   }
+  if (!unlimited && (!Number.isFinite(limitParam) || limitParam <= 0)) {
+    return res.status(400).json({ error: 'So luong phai la so duong hoac chon khong gioi han (0).' });
+  }
 
-  if ((Number.isFinite(centerLat) && !Number.isFinite(centerLng)) || (!Number.isFinite(centerLat) && Number.isFinite(centerLng))) {
+  if (!boundary && (Number.isFinite(centerLat) && !Number.isFinite(centerLng)) || (!Number.isFinite(centerLat) && Number.isFinite(centerLng))) {
     return res.status(400).json({ error: 'Toa do tam khong hop le.' });
   }
 
@@ -821,11 +1055,14 @@ app.post('/api/start', async (req, res) => {
   currentJob = {
     keyword,
     limit,
+    unlimited,
     headful,
     captchaApiKey,
+    boundary: boundary || null,
     centerLat: Number.isFinite(centerLat) ? centerLat : null,
     centerLng: Number.isFinite(centerLng) ? centerLng : null,
     radiusKm: Number.isFinite(radiusKm) ? radiusKm : null,
+    parallelTabs,
     state: 'queued',
     results: [],
     output: null,
@@ -958,6 +1195,254 @@ app.get('/api/parse-map-link', async (req, res) => {
   }
 });
 
+const OVERPASS_APIS = [
+  'https://overpass-api.de/api/interpreter',
+  'https://overpass.kumi.systems/api/interpreter',
+  'https://overpass.nchc.org.tw/api/interpreter'
+];
+
+async function fetchOverpass(query, timeoutMs = 30000) {
+  for (const endpoint of OVERPASS_APIS) {
+    try {
+      const r = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: `data=${encodeURIComponent(query)}`,
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      if (!r.ok) continue;
+      const raw = await r.text();
+      if (!raw.trim().startsWith('{')) continue;
+      try {
+        const data = JSON.parse(raw);
+        return { data, endpoint };
+      } catch (_) {
+        continue;
+      }
+    } catch (_) {
+      continue;
+    }
+  }
+  return null;
+}
+const NOMINATIM_SEARCH = 'https://nominatim.openstreetmap.org/search';
+const NOMINATIM_DETAILS = 'https://nominatim.openstreetmap.org/details';
+const VIETNAM_RELATION_ID = 49915;
+const AREA_ID_OFFSET = 2400000000;
+
+const nominatimHeaders = { 'User-Agent': 'gg-map-scraper/1.0 (local)', 'Accept-Language': 'vi' };
+
+/** Overpass: area id Vietnam (relation 49915). Một số server dùng 3600049915, một số 2400049915. */
+const VN_AREA_IDS = [3600049915, 2400049915];
+const VN_BBOX = [8.2, 102.1, 23.4, 109.5];
+
+/** Chỉ giữ relation có tag VN hoặc tên tiếng Việt (loại bỏ tỉnh Thái Lan, Campuchia trong bbox). */
+function isVietnamProvince(tags) {
+  if (tags['ISO3166-1:alpha2'] === 'VN' || tags['addr:country'] === 'VN') return true;
+  const nameVi = (tags['name:vi'] || '').trim();
+  if (nameVi) return true;
+  const name = (tags.name || '').trim();
+  if (!name) return false;
+  return /^(Tỉnh|Thành phố)\s/.test(name) || ['Hà Nội', 'Hồ Chí Minh', 'Đà Nẵng', 'Cần Thơ', 'Huế', 'Hải Phòng'].some((c) => name.startsWith(c) || name === c);
+}
+
+/** Lấy danh sách tỉnh/thành chỉ ở Việt Nam từ OSM (Overpass). */
+async function overpassProvinces() {
+  for (const areaId of VN_AREA_IDS) {
+    const query = `[out:json][timeout:30];area(${areaId})->.v;relation(area.v)["boundary"="administrative"]["admin_level"="4"];out body;`;
+    const result = await fetchOverpass(query, 30000);
+    const data = result?.data;
+    if (!data) continue;
+    const elements = (data.elements || []).filter((el) => el.type === 'relation' && el.tags && (el.tags.name || el.tags['name:vi']));
+    if (elements.length > 0) {
+      return elements
+        .map((el) => ({ osm_type: 'R', osm_id: el.id, name: (el.tags['name:vi'] || el.tags.name || '').trim() }))
+        .filter((a) => a.name)
+        .sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+    }
+  }
+  const [s, w, n, e] = VN_BBOX;
+  const bboxQuery = `[out:json][timeout:30];relation["boundary"="administrative"]["admin_level"="4"](${s},${w},${n},${e});out body;`;
+  const result = await fetchOverpass(bboxQuery, 30000);
+  const data = result?.data;
+  if (!data) return [];
+  const elements = (data.elements || []).filter((el) => el.type === 'relation' && el.tags && isVietnamProvince(el.tags));
+  return elements
+    .map((el) => ({ osm_type: 'R', osm_id: el.id, name: (el.tags['name:vi'] || el.tags.name || '').trim() }))
+    .filter((a) => a.name)
+    .sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+}
+
+/** Lấy phường/xã trong tỉnh (OSM relation id của tỉnh) - không qua cấp quận/huyện. */
+async function overpassWardsByProvince(provinceOsmId) {
+  const id = Number.parseInt(provinceOsmId, 10);
+  if (!Number.isFinite(id)) return [];
+  const areaId = AREA_ID_OFFSET + id;
+  const query = `[out:json][timeout:30];area(${areaId})->.a;relation(area.a)["boundary"="administrative"]["admin_level"="8"];out body;`;
+  const result = await fetchOverpass(query, 30000);
+  const data = result?.data;
+  if (!data) return [];
+  const elements = (data.elements || []).filter((el) => el.type === 'relation' && el.tags && (el.tags.name || el.tags['name:vi']));
+  return elements
+    .map((el) => ({
+      osm_type: 'R',
+      osm_id: el.id,
+      name: (el.tags['name:vi'] || el.tags.name || '').trim()
+    }))
+    .sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+}
+
+const VIETNAM_OPENAPI = 'https://provinces.open-api.vn/api';
+
+/** Fallback tỉnh (chỉ name, không có osm_id; khi Lấy vùng sẽ gọi place-boundary bằng q=name). */
+async function provincesFallbackOpenApi() {
+  try {
+    const r = await fetch(`${VIETNAM_OPENAPI}/p`, { headers: { 'Accept': 'application/json' } });
+    if (!r.ok) return [];
+    const data = await r.json();
+    return Array.isArray(data) ? data.map((x) => ({ code: x.code, name: x.name })) : [];
+  } catch (_) {}
+  return [];
+}
+
+async function wardsByOpenApiCode(provinceCode) {
+  try {
+    const r = await fetch(`${VIETNAM_OPENAPI}/p/${provinceCode}?depth=3`, { headers: { 'Accept': 'application/json' } });
+    if (!r.ok) return [];
+    const data = await r.json();
+    const wards = Array.isArray(data.districts)
+      ? data.districts.flatMap((d) => (Array.isArray(d.wards) ? d.wards : []))
+      : [];
+    return wards.map((x) => ({ code: x.code, name: x.name }));
+  } catch (_) {}
+  return [];
+}
+
+// Danh sách tỉnh/thành sử dụng GADM level 1 (không còn dùng OSM/geoBoundaries cho dropdown).
+app.get('/api/vietnam-admin/provinces', async (req, res) => {
+  try {
+    const features = await loadGadmLevel(1);
+    const list = features
+      .map((fe) => {
+        const p = fe.properties || {};
+        const name = (p.NAME_1 || p.VARNAME_1 || '').trim();
+        if (!name) return null;
+        const code = (p.ISO_1 || p.HASC_1 || p.GID_1 || '').trim();
+        return { name, code: code || name };
+      })
+      .filter(Boolean)
+      .sort((a, b) => (a.name || '').localeCompare(b.name || '', 'vi'));
+    return res.json(list);
+  } catch (err) {
+    return res.status(500).json({ error: 'Loi khi doc GADM level 1: ' + (err.message || '') });
+  }
+});
+
+// Danh sách xã/phường theo tỉnh, dùng GADM level 3. Không phân cấp quận/huyện để UI đơn giản.
+app.get('/api/vietnam-admin/wards', async (req, res) => {
+  const provinceName = String(req.query.provinceName || req.query.name || '').trim();
+  if (!provinceName) {
+    return res.status(400).json({ error: 'Thieu provinceName.' });
+  }
+  try {
+    const features = await loadGadmLevel(3);
+    const normProvince = normalizeAdminName(provinceName);
+    const wardsMap = new Map();
+    for (const fe of features) {
+      const p = fe.properties || {};
+      const n1 = normalizeAdminName(p.NAME_1 || '');
+      if (!n1 || n1 !== normProvince) continue;
+      const wardName = (p.NAME_3 || p.VARNAME_3 || '').trim();
+      if (!wardName) continue;
+      if (!wardsMap.has(wardName)) {
+        wardsMap.set(wardName, { name: wardName, code: wardName });
+      }
+    }
+    const list = Array.from(wardsMap.values()).sort((a, b) => (a.name || '').localeCompare(b.name || '', 'vi'));
+    return res.json(list);
+  } catch (err) {
+    return res.status(500).json({ error: 'Loi khi doc GADM level 3: ' + (err.message || '') });
+  }
+});
+
+// Lấy ranh giới từ GADM: nếu có wardName -> dùng level 3, ngược lại dùng level 1 (tỉnh).
+app.get('/api/gadm-boundary', async (req, res) => {
+  const provinceName = String(req.query.provinceName || req.query.province || '').trim();
+  const districtName = String(req.query.districtName || req.query.district || '').trim();
+  const wardName = String(req.query.wardName || req.query.ward || '').trim();
+
+  if (!provinceName) {
+    return res.status(400).json({ error: 'Thieu provinceName.' });
+  }
+
+  const useWard = Boolean(wardName);
+  const level = useWard ? 3 : 1;
+
+  try {
+    const geom = await getGadmBoundary(level, { provinceName, districtName, wardName });
+    if (!geom) {
+      return res.status(404).json({ error: 'Khong tim thay ranh gioi tuong ung trong GADM.' });
+    }
+    const display = useWard ? `${wardName}, ${provinceName}` : provinceName;
+    return res.json({
+      level,
+      provinceName,
+      districtName: districtName || null,
+      wardName: wardName || null,
+      boundary: geom,
+      display_name: display,
+      source: 'gadm'
+    });
+  } catch (err) {
+    return res.status(500).json({ error: 'Loi khi lay ranh gioi GADM: ' + (err.message || '') });
+  }
+});
+
+/** Resolve tên tỉnh từ osm_id (relation) qua Nominatim. */
+async function getProvinceNameByOsmId(osmId) {
+  try {
+    const url = new URL('https://nominatim.openstreetmap.org/details');
+    url.searchParams.set('format', 'json');
+    url.searchParams.set('osmtype', 'R');
+    url.searchParams.set('osmid', String(osmId));
+    const r = await fetch(url, { headers: { 'User-Agent': 'gg-map-scraper/1.0 (local)', 'Accept-Language': 'vi' } });
+    if (!r.ok) return null;
+    const data = await r.json();
+    return (data?.localname || data?.name || '').trim() || null;
+  } catch (_) {}
+  return null;
+}
+
+let openApiProvincesCache = null;
+async function getOpenApiProvinces() {
+  if (openApiProvincesCache) return openApiProvincesCache;
+  try {
+    const r = await fetch(`${VIETNAM_OPENAPI}/p`, { headers: { 'Accept': 'application/json' } });
+    if (!r.ok) return [];
+    const data = await r.json();
+    openApiProvincesCache = Array.isArray(data) ? data : [];
+    return openApiProvincesCache;
+  } catch (_) {}
+  return [];
+}
+
+/** Match tên tỉnh (từ OSM) với open-api để lấy code. */
+function normalizeProvinceNameForMatch(name) {
+  if (!name || typeof name !== 'string') return '';
+  return name.replace(/^(Tỉnh|Thành phố)\s+/i, '').trim();
+}
+
+async function getProvinceCodeByName(provinceName) {
+  const openList = await getOpenApiProvinces();
+  const normalized = normalizeProvinceNameForMatch(provinceName);
+  if (!normalized) return null;
+  const match = openList.find((p) => {
+    const n = normalizeProvinceNameForMatch(p.name);
+    return n === normalized || n.includes(normalized) || normalized.includes(n);
+  });
+  return match ? match.code : null;
+}
+
 app.get('/api/geocode', async (req, res) => {
   const query = String(req.query.q || '').trim();
   if (!query) {
@@ -978,7 +1463,23 @@ app.get('/api/geocode', async (req, res) => {
         });
         if (!r.ok) return [];
         const data = await r.json();
-        return Array.isArray(data) ? data.map((x) => ({ display_name: x.display_name, lat: x.lat, lon: x.lon })) : [];
+        return Array.isArray(data)
+          ? data.map((x) => {
+              const b = x.boundingbox;
+              const bounds = b && b.length >= 4
+                ? { south: parseFloat(b[0]), north: parseFloat(b[1]), west: parseFloat(b[2]), east: parseFloat(b[3]) }
+                : undefined;
+              return {
+                display_name: x.display_name,
+                lat: x.lat,
+                lon: x.lon,
+                bounds,
+                place_id: x.place_id,
+                osm_type: x.osm_type,
+                osm_id: x.osm_id
+              };
+            })
+          : [];
       })(),
       (async () => {
         const url = new URL('https://photon.komoot.io/api/');
@@ -1016,6 +1517,560 @@ app.get('/api/geocode', async (req, res) => {
     return res.status(500).json({ error: 'Loi khi goi dich vu tim kiem.' });
   }
 });
+
+/** Chuẩn hóa mảng tọa độ thành GeoJSON ring [lng, lat][] (đóng vòng nếu cần). */
+function normalizeRing(arr, minPoints = 10) {
+  if (!Array.isArray(arr) || arr.length < minPoints) return null;
+  const first = arr[0];
+  let ring;
+  if (Array.isArray(first) && first.length >= 2) {
+    const a = Number(first[0]);
+    const b = Number(first[1]);
+    const isLngLat = a >= -180 && a <= 180 && b >= -90 && b <= 90 && (Math.abs(a) > 1 || Math.abs(b) > 1);
+    ring = arr.map((p) => {
+      if (!Array.isArray(p) || p.length < 2) return null;
+      const x = Number(p[0]);
+      const y = Number(p[1]);
+      return isLngLat ? [x, y] : [y, x];
+    }).filter(Boolean);
+  } else if (first && typeof first === 'object' && typeof first.lat === 'number' && typeof first.lng === 'number') {
+    ring = arr.map((p) => (p && typeof p.lat === 'number' && typeof p.lng === 'number' ? [p.lng, p.lat] : null)).filter(Boolean);
+  } else {
+    return null;
+  }
+  if (ring.length < minPoints) return null;
+  const [x0, y0] = ring[0];
+  const [xl, yl] = ring[ring.length - 1];
+  if (x0 !== xl || y0 !== yl) ring.push([x0, y0]);
+  return ring;
+}
+
+/** Tìm trong object/array có mảng tọa độ dạng [[lng,lat],...] / [[lat,lng],...] hoặc [{lat,lng},...] đủ dài để là polygon */
+function findPolygonInPayload(obj, minPoints = 10) {
+  if (!obj || typeof obj !== 'object') return null;
+  if (Array.isArray(obj)) {
+    const ring = normalizeRing(obj, minPoints);
+    if (ring) return ring;
+    for (let i = 0; i < obj.length; i++) {
+      const found = findPolygonInPayload(obj[i], minPoints);
+      if (found) return found;
+    }
+    return null;
+  }
+  for (const key of Object.keys(obj)) {
+    const found = findPolygonInPayload(obj[key], minPoints);
+    if (found) return found;
+  }
+  return null;
+}
+
+async function fetchBoundaryFromGoogleMaps(placeName) {
+  let page = null;
+  try {
+    if (!mapSearchBrowser || !mapSearchBrowser.connected) {
+      mapSearchBrowser = await puppeteer.launch({
+        headless: 'new',
+        args: ['--no-sandbox', '--disable-setuid-sandbox'],
+        defaultViewport: { width: 1280, height: 800 }
+      });
+    }
+    page = await mapSearchBrowser.newPage();
+    page.setDefaultTimeout(20000);
+
+    let capturedBoundary = null;
+    const searchUrl = `https://www.google.com/maps/search/${encodeURIComponent(placeName)}`;
+    await page.setRequestInterception(true);
+    page.on('response', async (response) => {
+      if (capturedBoundary) return;
+      const ct = (response.headers()['content-type'] || '').toLowerCase();
+      const url = response.url();
+      if (!ct.includes('json') && !ct.includes('javascript') && !ct.includes('text/plain') && !url.includes('search') && !url.includes('maps')) return;
+      try {
+        const body = await response.text();
+        if (!body || body.length > 8_000_000) return;
+        let json = null;
+        try {
+          json = JSON.parse(body);
+        } catch (_) {
+          const open = body.indexOf('{');
+          const arrStart = body.indexOf('[');
+          if (open >= 0 && (arrStart < 0 || open < arrStart)) {
+            const end = body.lastIndexOf('}');
+            if (end > open) try { json = JSON.parse(body.slice(open, end + 1)); } catch (_) {}
+          }
+          if (!json && arrStart >= 0) {
+            const end = body.lastIndexOf(']');
+            if (end > arrStart) try { json = JSON.parse(body.slice(arrStart, end + 1)); } catch (_) {}
+          }
+        }
+        if (!json) return;
+        const coords = findPolygonInPayload(json, 10);
+        if (coords && coords.length >= 10) {
+          const ring = Array.isArray(coords[0]) ? [...coords] : coords;
+          const first = ring[0];
+          const last = ring[ring.length - 1];
+          if (first[0] !== last[0] || first[1] !== last[1]) ring.push([first[0], first[1]]);
+          capturedBoundary = { type: 'Polygon', coordinates: [ring] };
+        }
+      } catch (_) {}
+    });
+
+    await page.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 25000 });
+    await sleep(6000);
+
+    if (!capturedBoundary) {
+      const fromPage = await page.evaluate(() => {
+        const scripts = document.querySelectorAll('script');
+        const tryParse = (str) => {
+          try {
+            const arr = JSON.parse(str);
+            if (Array.isArray(arr) && arr.length >= 10 && Array.isArray(arr[0]) && arr[0].length >= 2) {
+              const ring = arr.map((p) => (Array.isArray(p) && p.length >= 2 ? [Number(p[1]), Number(p[0])] : null)).filter(Boolean);
+              if (ring.length >= 10) return ring;
+            }
+          } catch (_) {}
+          return null;
+        };
+        for (const s of scripts) {
+          const t = s.textContent || '';
+          const m1 = t.match(/\$d\s*\([^)]*\)\s*\)\s*,(\s*\[\[[\d.e\-,\s]+\]\])/);
+          if (m1) { const r = tryParse(m1[1]); if (r) return r; }
+          const arrMatch = t.match(/\[\[[\d.e\-]+,\s*[\d.e\-]+\](?:,\s*\[[\d.e\-]+,\s*[\d.e\-]+\]){9,}\]/);
+          if (arrMatch) {
+            const r = tryParse(arrMatch[0]);
+            if (r) return r;
+          }
+          const flatMatch = t.match(/(?:\[[\d.e\-]+,\s*[\d.e\-]+\],?\s*){10,}/);
+          if (flatMatch) {
+            const raw = '[' + flatMatch[0].replace(/,\s*$/, '') + ']';
+            const r = tryParse(raw);
+            if (r) return r;
+          }
+        }
+        return null;
+      }).catch(() => null);
+      if (fromPage && fromPage.length >= 10) {
+        const ring = [...fromPage];
+        const first = ring[0];
+        const last = ring[ring.length - 1];
+        if (first[0] !== last[0] || first[1] !== last[1]) ring.push([first[0], first[1]]);
+        capturedBoundary = { type: 'Polygon', coordinates: [ring] };
+      }
+    }
+
+    await page.close();
+    return { boundary: capturedBoundary, display_name: placeName, source: capturedBoundary ? 'google' : null };
+  } catch (err) {
+    if (page) try { await page.close(); } catch (_) {}
+    throw err;
+  }
+}
+
+app.get('/api/google-maps-boundary', async (req, res) => {
+  const q = String(req.query.q || '').trim();
+  if (!q) {
+    return res.status(400).json({ error: 'Thieu tham so q (ten dia danh).' });
+  }
+  try {
+    const data = await fetchBoundaryFromGoogleMaps(q);
+    if (data?.boundary) {
+      try {
+        data.boundary = await clipBoundaryToLand(data.boundary);
+      } catch (_) {}
+    }
+    return res.json(data);
+  } catch (err) {
+    return res.status(500).json({ error: `Loi khi lay bien gioi tu Google Maps: ${err.message}` });
+  }
+});
+
+app.get('/api/place-boundary', async (req, res) => {
+  const q = String(req.query.q || '').trim();
+  const placeId = req.query.place_id;
+  const osmType = (req.query.osmtype || req.query.osm_type || '').toUpperCase();
+  const osmId = req.query.osmid || req.query.osm_id;
+  const prefer = (req.query.prefer || 'google').toLowerCase();
+
+  if (q) {
+    try {
+      const fromTopo = await getProvinceBoundaryFromTopojson(q);
+      if (fromTopo && fromTopo.coordinates && fromTopo.coordinates.length > 0) {
+        return res.json({ boundary: fromTopo, display_name: q, source: 'geoBoundaries' });
+      }
+    } catch (_) {}
+  }
+
+  if (prefer === 'google' && q) {
+    try {
+      const data = await fetchBoundaryFromGoogleMaps(q);
+      if (data.boundary) {
+        let boundary = data.boundary;
+        try {
+          boundary = await clipBoundaryToLand(boundary);
+        } catch (_) {}
+        return res.json({ boundary, display_name: data.display_name || q, source: 'google' });
+      }
+    } catch (_) {
+      /* fallthrough: dùng OSM (sẽ resolve place_id/osm từ q nếu cần) */
+    }
+  }
+
+  let resolvedPlaceId = placeId;
+  let resolvedOsmType = osmType;
+  let resolvedOsmId = osmId;
+  if (q && (!resolvedPlaceId || !resolvedOsmType || !resolvedOsmId)) {
+    try {
+      const geoUrl = new URL('https://nominatim.openstreetmap.org/search');
+      geoUrl.searchParams.set('format', 'json');
+      geoUrl.searchParams.set('q', q);
+      geoUrl.searchParams.set('limit', '1');
+      const gr = await fetch(geoUrl, {
+        headers: { 'User-Agent': 'gg-map-scraper/1.0 (local)', 'Accept-Language': 'vi' }
+      });
+      if (gr.ok) {
+        const geoData = await gr.json();
+        const first = Array.isArray(geoData) ? geoData[0] : null;
+        if (first) {
+          resolvedPlaceId = resolvedPlaceId || first.place_id;
+          resolvedOsmType = resolvedOsmType || (first.osm_type || '').toUpperCase();
+          resolvedOsmId = resolvedOsmId || first.osm_id;
+        }
+      }
+    } catch (_) {}
+  }
+
+  if (!resolvedPlaceId && (!resolvedOsmType || !resolvedOsmId)) {
+    return res.status(400).json({ error: 'Can q (ten dia danh) hoac place_id hoac (osmtype + osmid).' });
+  }
+
+  const displayNameFromNominatim = (data) => data?.localname || data?.name || q;
+
+  try {
+    if (resolvedOsmType === 'R' && resolvedOsmId) {
+      const overpassBoundary = await getProvinceLandBoundaryFromOverpass(resolvedOsmId);
+      if (overpassBoundary?.coordinates?.length > 0) {
+        let boundary = overpassBoundary;
+        try {
+          boundary = await clipBoundaryToLand(boundary);
+        } catch (_) {}
+        return res.json({
+          boundary,
+          display_name: q || `Relation ${resolvedOsmId}`,
+          source: 'osm_overpass'
+        });
+      }
+    }
+
+    const url = new URL('https://nominatim.openstreetmap.org/details');
+    url.searchParams.set('format', 'json');
+    url.searchParams.set('polygon_geojson', '1');
+    if (resolvedPlaceId) {
+      url.searchParams.set('place_id', resolvedPlaceId);
+    } else {
+      url.searchParams.set('osmtype', resolvedOsmType);
+      url.searchParams.set('osmid', String(resolvedOsmId));
+    }
+
+    let r;
+    try {
+      r = await fetch(url, {
+        headers: { 'User-Agent': 'gg-map-scraper/1.0 (local)', 'Accept-Language': 'vi' }
+      });
+    } catch (_) {
+      return res.json({
+        boundary: null,
+        display_name: q || (resolvedOsmId ? `Relation ${resolvedOsmId}` : ''),
+        source: 'osm',
+        error: 'Khong the ket noi Nominatim.'
+      });
+    }
+    if (!r.ok) {
+      console.warn('[place-boundary] Nominatim details non-OK:', r.status);
+      return res.json({
+        boundary: null,
+        display_name: q || (resolvedOsmId ? `Relation ${resolvedOsmId}` : ''),
+        source: 'osm',
+        error: 'Khong lay duoc chi tiet dia danh.'
+      });
+    }
+    const raw = await r.text();
+    let data;
+    try {
+      data = raw.startsWith('{') ? JSON.parse(raw) : null;
+    } catch (_) {
+      return res.json({
+        boundary: null,
+        display_name: q || (resolvedOsmId ? `Relation ${resolvedOsmId}` : ''),
+        source: 'osm',
+        error: 'Phan hoi Nominatim khong hop le.'
+      });
+    }
+    let geom = data?.geometry;
+    if (!geom || (geom.type !== 'Polygon' && geom.type !== 'MultiPolygon')) {
+      return res.json({ boundary: null, display_name: displayNameFromNominatim(data), source: 'osm' });
+    }
+    geom = await clipBoundaryToLand(geom);
+    return res.json({ boundary: geom, display_name: displayNameFromNominatim(data), source: 'osm' });
+  } catch (err) {
+    console.error('[place-boundary]', err?.message || err);
+    return res.status(500).json({ error: 'Loi khi lay bien gioi. ' + (err?.message || '') });
+  }
+});
+
+/** Ranh giới đất liền tỉnh từ Overpass: way trong area, boundary=administrative, maritime!=yes. Nối các way thành hình khép kín. */
+async function getProvinceLandBoundaryFromOverpass(relationIdOrName) {
+  const id = Number.parseInt(relationIdOrName, 10);
+  const isRelationId = Number.isFinite(id) && id > 0;
+  let query;
+  if (isRelationId) {
+    const areaId = AREA_ID_OFFSET + id;
+    query = `[out:json][timeout:25];area(${areaId})->.a;(way(area.a)["boundary"="administrative"]["maritime"!="yes"]);out geom;`;
+  } else {
+    const name = String(relationIdOrName || '').trim();
+    if (!name) return null;
+    const escaped = name.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    query = `[out:json][timeout:25];area["name"="${escaped}"]->.a;(way(area.a)["boundary"="administrative"]["maritime"!="yes"]);out geom;`;
+  }
+  try {
+    const buildGeomFromRings = (rings) => {
+      if (!rings.length) return null;
+      if (rings.length === 1) return { type: 'Polygon', coordinates: [rings[0]] };
+      return { type: 'MultiPolygon', coordinates: rings.map((r) => [r]) };
+    };
+
+    const result = await fetchOverpass(query, 25000);
+    const data = result?.data;
+    if (data) {
+      const rings = stitchWaysToRings(data.elements || [], 2);
+      const geom = buildGeomFromRings(rings);
+      if (geom) return geom;
+    }
+
+    if (isRelationId) {
+      const relQuery = `[out:json][timeout:25];relation(${id});way(r);out geom;`;
+      const relResult = await fetchOverpass(relQuery, 25000);
+      const relData = relResult?.data;
+      if (relData) {
+        const rings = stitchWaysToRings(relData.elements || [], 2);
+        const geom = buildGeomFromRings(rings);
+        if (geom) return geom;
+      }
+    }
+
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/** Nối các way thành vòng kín (men theo bờ biển / biên giới, không cắt thẳng). */
+function stitchWaysToRings(elements, minPoints = 2) {
+  const segs = (elements || [])
+    .filter((el) => el.type === 'way' && Array.isArray(el.geometry) && el.geometry.length >= minPoints)
+    .map((way) => way.geometry.map((p) => [Number(p.lon), Number(p.lat)]));
+  if (segs.length === 0) return [];
+  const tol = 1e-5;
+  const same = (a, b) => Math.abs(a[0] - b[0]) < tol && Math.abs(a[1] - b[1]) < tol;
+  const rings = [];
+  let remaining = segs.map((s) => [...s]);
+  while (remaining.length > 0) {
+    let ring = remaining.shift();
+    if (ring.length < 3) continue;
+    let changed = true;
+    while (changed) {
+      changed = false;
+      const end = ring[ring.length - 1];
+      for (let i = 0; i < remaining.length; i++) {
+        const s = remaining[i];
+        if (same(s[0], end)) {
+          for (let k = 1; k < s.length; k++) ring.push(s[k]);
+          remaining.splice(i, 1);
+          changed = true;
+          break;
+        }
+        if (same(s[s.length - 1], end)) {
+          for (let k = s.length - 2; k >= 0; k--) ring.push(s[k]);
+          remaining.splice(i, 1);
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (ring.length >= 3) {
+      const first = ring[0];
+      const last = ring[ring.length - 1];
+      if (!same(first, last)) ring.push([first[0], first[1]]);
+      rings.push(ring);
+    }
+  }
+  return rings;
+}
+
+/** Overpass: way border_type=terrestrial, admin_level=2 — ranh giới đất liền VN (không biển). */
+const VN_TERRESTRIAL_BBOX = [2.6, 100.0, 23.5, 110.0];
+
+async function getVietnamLandBoundaryFromOverpass() {
+  const [s, w, n, e] = VN_TERRESTRIAL_BBOX;
+  const query = `[out:json][timeout:30];(way["border_type"="terrestrial"]["admin_level"="2"](${s},${w},${n},${e}););out geom;`;
+  try {
+    const result = await fetchOverpass(query, 30000);
+    const data = result?.data;
+    if (!data) return null;
+    const rings = stitchWaysToRings(data.elements || [], 3);
+    if (rings.length === 0) return null;
+    if (rings.length === 1) return { type: 'Polygon', coordinates: [rings[0]] };
+    return { type: 'MultiPolygon', coordinates: rings.map((r) => [r]) };
+  } catch (_) {
+    return null;
+  }
+}
+
+/** GADM GeoJSON các cấp hành chính Việt Nam (đặt tại thư mục gốc project). */
+const GADM_L1_PATH = path.join(ROOT_DIR, 'gadm41_VNM_1.json'); // Tỉnh / Thành phố (NAME_1)
+const GADM_L2_PATH = path.join(ROOT_DIR, 'gadm41_VNM_2.json'); // Quận / Huyện (NAME_2)
+const GADM_L3_PATH = path.join(ROOT_DIR, 'gadm41_VNM_3.json'); // Xã / Phường / Thị trấn (NAME_3)
+
+let gadmL1FeaturesCache = null;
+let gadmL2FeaturesCache = null;
+let gadmL3FeaturesCache = null;
+
+async function loadGadmLevel(level) {
+  let filePath;
+  let cacheRef;
+  if (level === 1) {
+    filePath = GADM_L1_PATH;
+    cacheRef = gadmL1FeaturesCache;
+  } else if (level === 2) {
+    filePath = GADM_L2_PATH;
+    cacheRef = gadmL2FeaturesCache;
+  } else if (level === 3) {
+    filePath = GADM_L3_PATH;
+    cacheRef = gadmL3FeaturesCache;
+  } else {
+    return [];
+  }
+  if (cacheRef) return cacheRef;
+  try {
+    const raw = await fs.readFile(filePath, 'utf8');
+    const json = JSON.parse(raw);
+    const features = Array.isArray(json.features) ? json.features : [];
+    if (level === 1) gadmL1FeaturesCache = features;
+    if (level === 2) gadmL2FeaturesCache = features;
+    if (level === 3) gadmL3FeaturesCache = features;
+    return features;
+  } catch {
+    return [];
+  }
+}
+
+/** Chuẩn hóa tên hành chính để so khớp. */
+function normalizeAdminName(str) {
+  if (!str || typeof str !== 'string') return '';
+  let s = str.trim();
+  s = s
+    .replace(/^(Tỉnh|Thanh pho|Thành phố|Quan|Quận|Huyen|Huyện|Thi xa|Thị xã|Thi tran|Thị trấn|Phuong|Phường|Xa|Xã)\s+/i, '')
+    .trim();
+  s = s.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  s = s.replace(/\s+/g, ' ').toLowerCase();
+  return s;
+}
+
+/** Lấy polygon từ GADM theo cấp và tên. */
+async function getGadmBoundary(level, { provinceName, districtName, wardName }) {
+  const features = await loadGadmLevel(level);
+  if (!features.length) return null;
+
+  const normProvince = normalizeAdminName(provinceName || '');
+  const normDistrict = normalizeAdminName(districtName || '');
+  const normWard = normalizeAdminName(wardName || '');
+
+  const matched = features.filter((fe) => {
+    const p = fe.properties || {};
+    const n1 = normalizeAdminName(p.NAME_1 || '');
+    if (normProvince && n1 !== normProvince) return false;
+    if (level >= 2) {
+      const n2 = normalizeAdminName(p.NAME_2 || '');
+      if (normDistrict && n2 !== normDistrict) return false;
+    }
+    if (level >= 3) {
+      const n3 = normalizeAdminName(p.NAME_3 || '');
+      if (normWard && n3 !== normWard) return false;
+    }
+    return true;
+  });
+
+  if (!matched.length) return null;
+
+  // Nếu chỉ có 1 feature thì trả về luôn geometry
+  if (matched.length === 1) {
+    const g = matched[0].geometry;
+    if (g && (g.type === 'Polygon' || g.type === 'MultiPolygon') && g.coordinates?.length) return g;
+    return null;
+  }
+
+  // Nhiều feature (vd một phường bị chia nhiều polygon) -> union lại
+  let merged = null;
+  for (const fe of matched) {
+    const g = fe.geometry;
+    if (!g || !g.coordinates) continue;
+    const feat = g.type === 'Polygon' ? turfPolygon(g.coordinates) : turfMultiPolygon(g.coordinates);
+    if (!merged) {
+      merged = feat;
+    } else {
+      const u = union(merged, feat);
+      if (u && u.geometry) merged = u;
+    }
+  }
+  if (!merged || !merged.geometry || !merged.geometry.coordinates?.length) return null;
+  return merged.geometry;
+}
+
+/** Point-in-polygon (ray casting). boundary: GeoJSON Polygon or MultiPolygon */
+function isWithinBoundary(lat, lng, boundary) {
+  if (!boundary || !boundary.coordinates) return true;
+  const point = [Number(lng), Number(lat)];
+  if (!Number.isFinite(point[0]) || !Number.isFinite(point[1])) return true;
+
+  const pointInRing = (ring, p) => {
+    const x = p[0];
+    const y = p[1];
+    let inside = false;
+    const n = ring.length;
+    for (let i = 0, j = n - 1; i < n; j = i++) {
+      const xi = ring[i][0];
+      const yi = ring[i][1];
+      const xj = ring[j][0];
+      const yj = ring[j][1];
+      if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+    }
+    return inside;
+  };
+
+  if (boundary.type === 'Polygon') {
+    const outer = boundary.coordinates[0];
+    if (!pointInRing(outer, point)) return false;
+    for (let i = 1; i < boundary.coordinates.length; i++) {
+      if (pointInRing(boundary.coordinates[i], point)) return false;
+    }
+    return true;
+  }
+  if (boundary.type === 'MultiPolygon') {
+    for (const poly of boundary.coordinates) {
+      const outer = poly[0];
+      if (!pointInRing(outer, point)) continue;
+      let inHole = false;
+      for (let i = 1; i < poly.length; i++) {
+        if (pointInRing(poly[i], point)) {
+          inHole = true;
+          break;
+        }
+      }
+      if (!inHole) return true;
+    }
+    return false;
+  }
+  return true;
+}
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {

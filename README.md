@@ -18,6 +18,14 @@ npm start
 
 Mo trinh duyet: `http://localhost:3000`
 
+## Test API truoc khi ap dung
+Sau khi sua backend (API tinh/phuong/xa, place-boundary, ...) nen chay test truoc khi xem la xong:
+
+1. Bat server: `npm start`
+2. Trong terminal khac: `npm run test:api`
+
+Test kiem tra: dang nhap, danh sach tinh (chi VN), wards theo tinh, place-boundary (OSM, boundary hop le). Neu co FAIL thi sua code roi chay lai.
+
 ## Dang nhap
 Mac dinh:
 - Tai khoan: `admin`
@@ -40,6 +48,12 @@ APP_USER=youruser APP_PASS=yourpass API_KEY=yourapikey npm start
 ```
 
 Neu khong set `API_KEY`, he thong tu tao va in ra trong terminal.
+
+## Ranh gioi tinh/thanh (ban do)
+- File `geoBoundaries-VNM-ADM1.topojson` trong thu muc goc: danh sach tinh, mat na dat lien, va ranh gioi (neu khong co file GeoJSON ben duoi).
+- **Duong bien chi tiet hon:** Dat file **GeoJSON** ten `geoBoundaries-VNM-ADM1.geojson` trong thu muc goc. Ung dung uu tien doc ranh gioi tung tinh tu file nay. Nguon goi y:
+  - [geoBoundaries VNM ADM1](https://github.com/wmgeolab/geoBoundaries/raw/9469f09/releaseData/gbOpen/VNM/ADM1/geoBoundaries-VNM-ADM1.geojson) — full resolution.
+  - **Chi tiet hon (GADM):** xem file [BOUNDARY-SOURCES.md](BOUNDARY-SOURCES.md) — huong dan tai GADM (GeoPackage/GeoJSON), OSM Geofabrik; app ho tro ca dinh dang GADM (NAME_1).
 
 ## Su dung
 - Nhap tu khoa

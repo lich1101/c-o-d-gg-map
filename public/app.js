@@ -2,9 +2,25 @@ const $ = (id) => document.getElementById(id);
 
 const keywordInput = $('keyword');
 const limitInput = $('limit');
+const limitUnlimitedInput = $('limitUnlimited');
+const limitFieldWrap = $('limitFieldWrap');
+const regionModeCenter = $('regionModeCenter');
+const regionModePlace = $('regionModePlace');
+const regionCenterWrap = $('regionCenterWrap');
+const regionPlaceWrap = $('regionPlaceWrap');
+const tabByPlace = $('tabByPlace');
+const tabByCircle = $('tabByCircle');
+const mapCenterControls = $('mapCenterControls');
+const mapCenterNote = $('mapCenterNote');
+const placeNameInput = $('placeNameInput');
+const applyPlaceBtn = $('applyPlaceBtn');
+const placeSearchResults = $('placeSearchResults');
+const adminProvince = $('adminProvince');
+const adminWard = $('adminWard');
 const centerLatInput = $('centerLat');
 const centerLngInput = $('centerLng');
 const radiusInput = $('radiusKm');
+const parallelTabsInput = $('parallelTabs');
 const headfulInput = $('headful');
 const captchaApiKeyInput = $('captchaApiKey');
 const startBtn = $('startBtn');
@@ -29,18 +45,31 @@ const resultsBody = $('resultsBody');
 let currentState = 'idle';
 
 const DEFAULT_CENTER = { lat: 21.028511, lng: 105.804817 };
+const CARTO_STYLE = 'https://basemaps.cartocdn.com/gl/positron-gl-style/style.json';
 let map;
-let markersLayer;
+let placeMarkers = [];
 let centerMarker = null;
-let radiusCircle = null;
 let markersBounds = null;
 let userInteracted = false;
 let searchTimer = null;
 let activeSearchId = 0;
+let currentBoundary = null;
+let currentGridCells = [];
 
 const parseNumber = (value) => {
   const num = Number.parseFloat(value);
   return Number.isFinite(num) ? num : null;
+};
+
+const haversineKm = (lat1, lon1, lat2, lon2) => {
+  const R = 6371;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos((lat1 * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180) * Math.sin(dLon / 2) ** 2;
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return R * c;
 };
 
 const escapeHtml = (value) => {
@@ -55,11 +84,11 @@ const escapeHtml = (value) => {
 const setStatus = ({ state, total = 0, count = 0 }) => {
   currentState = state;
   statusEl.textContent = state === 'running' ? 'Dang chay' : state === 'done' ? 'Hoan tat' : state === 'cancelled' ? 'Da dung' : 'Idle';
-  totalEl.textContent = total || 0;
+  totalEl.textContent = total === 0 ? '∞' : total;
   countEl.textContent = count || 0;
 
   const percent = total > 0 ? Math.min(100, Math.round((count / total) * 100)) : 0;
-  progressBar.style.width = `${percent}%`;
+  progressBar.style.width = total === 0 ? `${Math.min(95, percent)}%` : `${percent}%`;
 
   stopBtn.disabled = state !== 'running';
   startBtn.disabled = state === 'running';
@@ -117,33 +146,70 @@ const enableExports = () => {
 };
 
 const initMap = () => {
-  map = L.map('map', {
-    zoomControl: true,
-    scrollWheelZoom: true,
-    zoomAnimation: true,
-    fadeAnimation: true,
-    markerZoomAnimation: true
-  }).setView([DEFAULT_CENTER.lat, DEFAULT_CENTER.lng], 13);
+  const baseUrl = CARTO_STYLE.replace(/\/[^/]*$/, '/');
 
-  L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png', {
-    maxZoom: 19,
-    attribution: '&copy; OpenStreetMap, &copy; CARTO'
-  }).addTo(map);
+  fetch(CARTO_STYLE)
+    .then((r) => r.json())
+    .then((style) => {
+      if (style.sprite && !style.sprite.startsWith('http')) {
+        style.sprite = baseUrl + style.sprite;
+      }
+      if (style.glyphs && !style.glyphs.startsWith('http')) {
+        style.glyphs = baseUrl + style.glyphs;
+      }
+      if (style.layers) {
+        const hideWaterLabel = (id) => {
+          const lower = (id || '').toLowerCase();
+          return lower.includes('watername_ocean') || lower.includes('watername_sea');
+        };
+        style.layers = style.layers.map((layer) => {
+          if (layer.type === 'symbol' && hideWaterLabel(layer.id)) {
+            return { ...layer, layout: { ...(layer.layout || {}), visibility: 'none' } };
+          }
+          return layer;
+        });
+      }
+      return style;
+    })
+    .then((style) => {
+      map = new maplibregl.Map({
+        container: 'map',
+        style,
+        center: [DEFAULT_CENTER.lng, DEFAULT_CENTER.lat],
+        zoom: 13
+      });
 
-  markersLayer = L.layerGroup().addTo(map);
+      map.addControl(new maplibregl.NavigationControl(), 'top-right');
 
-  map.on('click', (event) => {
-    const { lat, lng } = event.latlng;
-    setCenter(lat, lng, { updateInputs: true, fly: true });
-  });
+      map.on('click', (event) => {
+        const { lng, lat } = event.lngLat;
+        setCenter(lat, lng, { updateInputs: true, fly: true });
+      });
 
-  map.on('dragstart', () => {
-    userInteracted = true;
-  });
+      map.on('dragstart', () => {
+        userInteracted = true;
+      });
 
-  map.on('zoomstart', () => {
-    userInteracted = true;
-  });
+      map.on('zoomstart', () => {
+        userInteracted = true;
+      });
+    })
+    .catch((err) => {
+      console.error('Load style that bai, dung style mac dinh.', err);
+      map = new maplibregl.Map({
+        container: 'map',
+        style: CARTO_STYLE,
+        center: [DEFAULT_CENTER.lng, DEFAULT_CENTER.lat],
+        zoom: 13
+      });
+      map.addControl(new maplibregl.NavigationControl(), 'top-right');
+      map.on('click', (event) => {
+        const { lng, lat } = event.lngLat;
+        setCenter(lat, lng, { updateInputs: true, fly: true });
+      });
+      map.on('dragstart', () => { userInteracted = true; });
+      map.on('zoomstart', () => { userInteracted = true; });
+    });
 };
 
 const setCenter = (lat, lng, { updateInputs = false, fly = false } = {}) => {
@@ -153,19 +219,18 @@ const setCenter = (lat, lng, { updateInputs = false, fly = false } = {}) => {
   }
 
   if (!centerMarker) {
-    const centerIcon = L.divIcon({
-      className: 'center-marker-icon',
-      html: '<div class="center-marker-inner"></div>',
-      iconSize: [24, 24],
-      iconAnchor: [12, 12]
-    });
-    centerMarker = L.marker([lat, lng], { draggable: true, icon: centerIcon }).addTo(map);
-    centerMarker.on('dragend', (event) => {
-      const pos = event.target.getLatLng();
+    const el = document.createElement('div');
+    el.className = 'center-marker-icon';
+    el.innerHTML = '<div class="center-marker-inner"></div>';
+    centerMarker = new maplibregl.Marker({ element: el, draggable: true })
+      .setLngLat([lng, lat])
+      .addTo(map);
+    centerMarker.on('dragend', () => {
+      const pos = centerMarker.getLngLat();
       setCenter(pos.lat, pos.lng, { updateInputs: true, fly: false });
     });
   } else {
-    centerMarker.setLatLng([lat, lng]);
+    centerMarker.setLngLat([lng, lat]);
   }
 
   if (updateInputs) {
@@ -174,7 +239,7 @@ const setCenter = (lat, lng, { updateInputs = false, fly = false } = {}) => {
   }
 
   if (fly) {
-    map.panTo([lat, lng]);
+    map.flyTo({ center: [lng, lat], essential: true });
   }
 
   updateRadiusCircle();
@@ -182,58 +247,75 @@ const setCenter = (lat, lng, { updateInputs = false, fly = false } = {}) => {
 
 const clearCenter = () => {
   if (centerMarker) {
-    map.removeLayer(centerMarker);
+    centerMarker.remove();
     centerMarker = null;
   }
-  if (radiusCircle) {
-    map.removeLayer(radiusCircle);
-    radiusCircle = null;
+  if (map.getLayer('radius-circle-fill')) {
+    map.removeLayer('radius-circle-fill');
+    map.removeLayer('radius-circle-line');
+    map.removeSource('radius-circle');
   }
 };
 
 const updateRadiusCircle = () => {
   if (!centerMarker) {
-    if (radiusCircle) {
-      map.removeLayer(radiusCircle);
-      radiusCircle = null;
+    if (map.getLayer('radius-circle-fill')) {
+      map.removeLayer('radius-circle-fill');
+      map.removeLayer('radius-circle-line');
+      map.removeSource('radius-circle');
     }
     return;
   }
 
   const radiusKm = parseNumber(radiusInput.value);
   if (!radiusKm || radiusKm <= 0) {
-    if (radiusCircle) {
-      map.removeLayer(radiusCircle);
-      radiusCircle = null;
+    if (map.getLayer('radius-circle-fill')) {
+      map.removeLayer('radius-circle-fill');
+      map.removeLayer('radius-circle-line');
+      map.removeSource('radius-circle');
     }
     return;
   }
 
-  const { lat, lng } = centerMarker.getLatLng();
-  const radiusMeters = radiusKm * 1000;
+  const { lng, lat } = centerMarker.getLngLat();
+  const circle = turf.circle([lng, lat], radiusKm, { units: 'kilometers', steps: 64 });
 
-  if (!radiusCircle) {
-    radiusCircle = L.circle([lat, lng], {
-      radius: radiusMeters,
-      color: '#e85d34',
-      fillColor: '#ff6a3d',
-      fillOpacity: 0.12,
-      weight: 2.5,
-      dashArray: '6, 6'
-    }).addTo(map);
+  const addCircleLayers = () => {
+    if (map.getSource('radius-circle')) {
+      map.getSource('radius-circle').setData(circle);
+    } else {
+      map.addSource('radius-circle', { type: 'geojson', data: circle });
+      map.addLayer({
+        id: 'radius-circle-fill',
+        type: 'fill',
+        source: 'radius-circle',
+        paint: { 'fill-color': '#ff6a3d', 'fill-opacity': 0.12 }
+      });
+      map.addLayer({
+        id: 'radius-circle-line',
+        type: 'line',
+        source: 'radius-circle',
+        paint: { 'line-color': '#e85d34', 'line-width': 2.5, 'line-dasharray': [2, 2] }
+      });
+    }
+    fitMapToCircle();
+  };
+
+  if (map.isStyleLoaded()) {
+    addCircleLayers();
   } else {
-    radiusCircle.setLatLng([lat, lng]);
-    radiusCircle.setRadius(radiusMeters);
+    map.once('load', addCircleLayers);
   }
-
-  fitMapToCircle();
 };
 
 const fitMapToCircle = () => {
-  if (!radiusCircle) return;
-  const bounds = radiusCircle.getBounds();
-  if (!bounds.isValid()) return;
-  map.fitBounds(bounds, { padding: [40, 40], maxZoom: 16 });
+  if (!map.getSource('radius-circle')) return;
+  const radiusKm = parseNumber(radiusInput.value);
+  if (!centerMarker || !radiusKm || radiusKm <= 0) return;
+  const { lng, lat } = centerMarker.getLngLat();
+  const circle = turf.circle([lng, lat], radiusKm, { units: 'kilometers', steps: 64 });
+  const bbox = turf.bbox(circle);
+  map.fitBounds([[bbox[0], bbox[1]], [bbox[2], bbox[3]]], { padding: 40, maxZoom: 16 });
 };
 
 const syncCenterFromInputs = () => {
@@ -249,28 +331,172 @@ const syncCenterFromInputs = () => {
 };
 
 const resetMapMarkers = () => {
-  markersLayer.clearLayers();
+  placeMarkers.forEach((m) => m.remove());
+  placeMarkers = [];
   markersBounds = null;
   userInteracted = false;
+  clearGridLayers();
 };
 
 const fitResults = () => {
   if (!markersBounds) return;
-  map.fitBounds(markersBounds, { padding: [30, 30] });
+  map.fitBounds(markersBounds, { padding: 30 });
+};
+
+const clearBoundaryLayer = () => {
+  if (!map || !map.getSource) return;
+  try {
+    if (map.getLayer('region-boundary-fill')) {
+      map.removeLayer('region-boundary-fill');
+      map.removeLayer('region-boundary-line');
+      map.removeSource('region-boundary');
+    }
+  } catch (_) {}
+};
+
+const clearGridLayers = () => {
+  if (!map || !map.getSource) return;
+  try {
+    if (map.getLayer('grid-cells-line')) {
+      map.removeLayer('grid-cells-line');
+    }
+    if (map.getLayer('grid-cells-label')) {
+      map.removeLayer('grid-cells-label');
+    }
+    if (map.getSource('grid-cells')) {
+      map.removeSource('grid-cells');
+    }
+  } catch (_) {}
+};
+
+const setGridLayers = (cells) => {
+  if (!map || !map.addSource) return;
+  clearGridLayers();
+  currentGridCells = Array.isArray(cells) ? cells : [];
+  if (!currentGridCells.length) return;
+
+  const features = currentGridCells.map((c) => {
+    const minLng = Number(c.minLng);
+    const minLat = Number(c.minLat);
+    const maxLng = Number(c.maxLng);
+    const maxLat = Number(c.maxLat);
+    if (!Number.isFinite(minLng) || !Number.isFinite(minLat) || !Number.isFinite(maxLng) || !Number.isFinite(maxLat)) {
+      return null;
+    }
+    return {
+      type: 'Feature',
+      properties: { index: c.index },
+      geometry: {
+        type: 'Polygon',
+        coordinates: [[
+          [minLng, minLat],
+          [maxLng, minLat],
+          [maxLng, maxLat],
+          [minLng, maxLat],
+          [minLng, minLat]
+        ]]
+      }
+    };
+  }).filter(Boolean);
+
+  if (!features.length) return;
+
+  const fc = { type: 'FeatureCollection', features };
+
+  const addLayers = () => {
+    if (map.getSource('grid-cells')) {
+      map.getSource('grid-cells').setData(fc);
+    } else {
+      map.addSource('grid-cells', { type: 'geojson', data: fc });
+      map.addLayer({
+        id: 'grid-cells-line',
+        type: 'line',
+        source: 'grid-cells',
+        paint: {
+          'line-color': '#ffb347',
+          'line-width': 1,
+          'line-opacity': 0.8
+        }
+      });
+      map.addLayer({
+        id: 'grid-cells-label',
+        type: 'symbol',
+        source: 'grid-cells',
+        layout: {
+          'text-field': ['get', 'index'],
+          'text-size': 11
+        },
+        paint: {
+          'text-color': '#d65f00',
+          'text-halo-color': '#ffffff',
+          'text-halo-width': 1
+        }
+      });
+    }
+  };
+
+  if (map.isStyleLoaded()) addLayers();
+  else map.once('load', addLayers);
+};
+
+const setBoundaryLayer = (boundary) => {
+  if (!boundary?.coordinates || !map?.addSource) return;
+  clearBoundaryLayer();
+  const geojson = { type: 'Feature', properties: {}, geometry: boundary };
+  const addLayer = () => {
+    if (map.getSource('region-boundary')) {
+      map.getSource('region-boundary').setData(geojson);
+    } else {
+      map.addSource('region-boundary', { type: 'geojson', data: geojson });
+      map.addLayer({
+        id: 'region-boundary-fill',
+        type: 'fill',
+        source: 'region-boundary',
+        paint: { 'fill-color': '#ff6a3d', 'fill-opacity': 0.15 }
+      });
+      map.addLayer({
+        id: 'region-boundary-line',
+        type: 'line',
+        source: 'region-boundary',
+        paint: { 'line-color': '#e85d34', 'line-width': 2.5 }
+      });
+    }
+    const bbox = turf.bbox(geojson);
+    map.fitBounds([[bbox[0], bbox[1]], [bbox[2], bbox[3]]], { padding: 50, maxZoom: 14 });
+  };
+  if (map.isStyleLoaded()) addLayer();
+  else map.once('load', addLayer);
 };
 
 const addPlaceMarker = (data) => {
-  const lat = parseNumber(data.lat);
-  const lng = parseNumber(data.lng);
+  let lat = parseNumber(data.lat);
+  let lng = parseNumber(data.lng);
+
+  // Neu backend khong tra lat/lng nhung co map_url thi thu bat lai tu URL (fallback).
+  if ((lat === null || lng === null) && data.map_url) {
+    try {
+      const url = String(data.map_url);
+      let m = url.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/);
+      if (!m) {
+        m = url.match(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/);
+      }
+      if (m) {
+        lat = Number.parseFloat(m[1]);
+        lng = Number.parseFloat(m[2]);
+      }
+    } catch (_) {
+      // ignore, se bo qua marker neu khong bat duoc
+    }
+  }
+
   if (lat === null || lng === null) return;
 
-  const placeIcon = L.divIcon({
-    className: 'place-marker-icon',
-    html: '<div class="place-marker-dot"></div>',
-    iconSize: [14, 14],
-    iconAnchor: [7, 7]
-  });
-  const marker = L.marker([lat, lng], { icon: placeIcon }).addTo(markersLayer);
+  const el = document.createElement('div');
+  el.className = 'place-marker-icon';
+  el.innerHTML = '<div class="place-marker-dot"></div>';
+  const marker = new maplibregl.Marker({ element: el })
+    .setLngLat([lng, lat])
+    .addTo(map);
 
   const name = escapeHtml(data.name || 'Dia diem');
   const address = escapeHtml(data.address || '');
@@ -284,26 +510,27 @@ const addPlaceMarker = (data) => {
       ${rating !== '—' ? `<div class="map-popup-rating">★ ${rating}</div>` : ''}
     </div>
   `;
-  marker.bindPopup(popupContent, {
-    minWidth: 220,
-    maxWidth: 280,
-    className: 'custom-popup'
-  });
+  const popup = new maplibregl.Popup({ offset: 12, closeButton: true })
+    .setHTML(popupContent)
+    .setMaxWidth('280px');
+  marker.setPopup(popup);
 
   if (!markersBounds) {
-    markersBounds = L.latLngBounds([[lat, lng]]);
+    markersBounds = [[lng, lat], [lng, lat]];
   } else {
-    markersBounds.extend([lat, lng]);
+    markersBounds[0][0] = Math.min(markersBounds[0][0], lng);
+    markersBounds[0][1] = Math.min(markersBounds[0][1], lat);
+    markersBounds[1][0] = Math.max(markersBounds[1][0], lng);
+    markersBounds[1][1] = Math.max(markersBounds[1][1], lat);
   }
+  placeMarkers.push(marker);
 
   if (!userInteracted && !centerMarker) {
-    const sw = markersBounds.getSouthWest();
-    const ne = markersBounds.getNorthEast();
-    const singlePoint = sw.lat === ne.lat && sw.lng === ne.lng;
+    const singlePoint = markersBounds[0][0] === markersBounds[1][0] && markersBounds[0][1] === markersBounds[1][1];
     if (singlePoint) {
-      map.setView([lat, lng], 15);
+      map.flyTo({ center: [lng, lat], zoom: 15, essential: true });
     } else {
-      map.fitBounds(markersBounds, { padding: [30, 30] });
+      map.fitBounds(markersBounds, { padding: 30 });
     }
   }
 };
@@ -321,7 +548,7 @@ const applySearchResult = (item) => {
   const lng = Number.parseFloat(item.lon);
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
   setCenter(lat, lng, { updateInputs: true, fly: true });
-  map.setView([lat, lng], 15);
+  map.flyTo({ center: [lng, lat], zoom: 15, essential: true });
   mapSearchInput.value = item.display_name || '';
   clearSearchResults();
 };
@@ -432,7 +659,7 @@ locateBtn.addEventListener('click', () => {
     (pos) => {
       const { latitude, longitude } = pos.coords;
       setCenter(latitude, longitude, { updateInputs: true, fly: true });
-      map.setView([latitude, longitude], 15);
+      map.flyTo({ center: [longitude, latitude], zoom: 15, essential: true });
       locateBtn.disabled = false;
       locateBtn.textContent = originalText;
       appendLog('Da lay vi tri hien tai.');
@@ -486,7 +713,7 @@ const applyMapLink = async () => {
   centerLatInput.value = lat.toFixed(6);
   centerLngInput.value = lng.toFixed(6);
   setCenter(lat, lng, { updateInputs: false, fly: true });
-  map.setView([lat, lng], 15);
+  map.flyTo({ center: [lng, lat], zoom: 15, essential: true });
   appendLog(`Da ap dung toa do tu link: ${lat.toFixed(6)}, ${lng.toFixed(6)}`);
 };
 
@@ -498,15 +725,274 @@ mapLinkInput?.addEventListener('keydown', (e) => {
   }
 });
 
+const updateLimitFieldVisibility = () => {
+  limitFieldWrap.style.display = limitUnlimitedInput.checked ? 'none' : '';
+};
+limitUnlimitedInput.addEventListener('change', updateLimitFieldVisibility);
+updateLimitFieldVisibility();
+
+const updateRegionModeVisibility = () => {
+  const byPlace = regionModePlace.checked;
+  regionCenterWrap.style.display = byPlace ? 'none' : 'grid';
+  regionPlaceWrap.style.display = byPlace ? 'grid' : 'none';
+  if (tabByPlace) tabByPlace.classList.toggle('active', byPlace);
+  if (tabByPlace) tabByPlace.setAttribute('aria-selected', byPlace ? 'true' : 'false');
+  if (tabByCircle) tabByCircle.classList.toggle('active', !byPlace);
+  if (tabByCircle) tabByCircle.setAttribute('aria-selected', !byPlace ? 'true' : 'false');
+  if (mapCenterControls) mapCenterControls.style.display = byPlace ? 'none' : 'flex';
+  if (mapCenterNote) mapCenterNote.style.display = byPlace ? 'none' : 'block';
+  if (!byPlace) {
+    currentBoundary = null;
+    clearBoundaryLayer();
+  }
+};
+
+tabByPlace.addEventListener('click', () => {
+  regionModePlace.checked = true;
+  regionModeCenter.checked = false;
+  updateRegionModeVisibility();
+  updateRegionPlaceProvinces();
+});
+tabByCircle.addEventListener('click', () => {
+  regionModeCenter.checked = true;
+  regionModePlace.checked = false;
+  updateRegionModeVisibility();
+});
+
+updateRegionModeVisibility();
+updateRegionPlaceProvinces();
+
+function optionValue(item) {
+  return String(item.code != null ? item.code : item.name || '');
+}
+
+const adminProvinceWrap = $('adminProvinceWrap');
+const adminWardWrap = $('adminWardWrap');
+
+const loadProvinces = async () => {
+  if (provincesLoaded) return;
+  adminProvince.disabled = true;
+  adminProvinceWrap?.classList.add('loading');
+  adminProvince.innerHTML = '<option value="">Dang tai...</option>';
+  try {
+    const res = await fetch('/api/vietnam-admin/provinces');
+    if (res.status === 401) { window.location.href = '/login'; return; }
+    const list = await res.json().catch(() => []);
+    adminProvince.innerHTML = '<option value="">-- Chon tinh/thanh --</option>';
+    (list || []).forEach((p) => {
+      const opt = document.createElement('option');
+      opt.value = optionValue(p);
+      opt.textContent = p.name || '';
+      adminProvince.appendChild(opt);
+    });
+    provincesLoaded = true;
+    adminProvince.disabled = list.length === 0;
+    if (list.length === 0) adminProvince.innerHTML = '<option value="">Khong co du lieu</option>';
+  } catch (_) {
+    adminProvince.innerHTML = '<option value="">Loi tai danh sach</option>';
+  }
+  adminProvinceWrap?.classList.remove('loading');
+};
+
+const loadWards = async (provinceCode) => {
+  adminWard.disabled = true;
+  adminWardWrap?.classList.add('loading');
+  adminWard.innerHTML = '<option value="">Dang tai...</option>';
+  const provinceName = adminProvince.options[adminProvince.selectedIndex]?.textContent?.trim() || '';
+  if (!provinceCode || !provinceName || provinceName.startsWith('--')) {
+    adminWardWrap?.classList.remove('loading');
+    adminWard.innerHTML = '<option value="">-- Chon tinh truoc --</option>';
+    return;
+  }
+  try {
+    const res = await fetch(`/api/vietnam-admin/wards?provinceName=${encodeURIComponent(provinceName)}`);
+    if (res.status === 401) { window.location.href = '/login'; return; }
+    const list = await res.json().catch(() => []);
+    adminWard.innerHTML = '<option value="">-- Chon phuong/xa (tuy chon) --</option>';
+    (list || []).forEach((w) => {
+      const opt = document.createElement('option');
+      opt.value = optionValue(w);
+      opt.textContent = w.name || '';
+      adminWard.appendChild(opt);
+    });
+    adminWard.disabled = list.length === 0;
+    if (list.length === 0) adminWard.innerHTML = '<option value="">Khong co phuong/xa</option>';
+  } catch (_) {
+    adminWard.innerHTML = '<option value="">Loi tai danh sach</option>';
+  }
+  adminWardWrap?.classList.remove('loading');
+};
+
+let provincesLoaded = false;
+let lastPlaceResults = [];
+
+function updateRegionPlaceProvinces() {
+  if (regionModePlace.checked && regionPlaceWrap.style.display !== 'none') loadProvinces();
+}
+adminProvince.addEventListener('change', () => {
+  loadWards(adminProvince.value);
+});
+
+/** Chỉ gán text vào ô địa danh khi user chọn từ dropdown; không vẽ. */
+const applyPlaceResult = (item) => {
+  if (!item) return;
+  placeNameInput.value = item.display_name || '';
+  placeSearchResults.innerHTML = '';
+  placeSearchResults.classList.remove('active');
+};
+
+const runPlaceSearch = async () => {
+  const query = placeNameInput.value.trim();
+  if (!query) {
+    placeSearchResults.innerHTML = '';
+    placeSearchResults.classList.remove('active');
+    return;
+  }
+  placeSearchResults.innerHTML = '<div class="search-empty">Dang tim...</div>';
+  placeSearchResults.classList.add('active');
+  const res = await fetch(`/api/geocode?q=${encodeURIComponent(query)}`);
+  if (res.status === 401) {
+    window.location.href = '/login';
+    return;
+  }
+  const data = await res.json().catch(() => ({ results: [] }));
+  const items = Array.isArray(data.results) ? data.results : [];
+  lastPlaceResults = items;
+  placeSearchResults.innerHTML = '';
+  if (!items.length) {
+    placeSearchResults.innerHTML = '<div class="search-empty">Khong tim thay.</div>';
+    placeSearchResults.classList.add('active');
+    return;
+  }
+  items.forEach((item) => {
+    const row = document.createElement('div');
+    row.className = 'search-item';
+    row.textContent = item.display_name || `${item.lat}, ${item.lon}`;
+    row.addEventListener('click', () => applyPlaceResult(item));
+    placeSearchResults.appendChild(row);
+  });
+  placeSearchResults.classList.add('active');
+};
+
+const onLayVungClick = async () => {
+  const provinceOpt = adminProvince.options[adminProvince.selectedIndex];
+  const wardOpt = adminWard.options[adminWard.selectedIndex];
+  const provinceName = provinceOpt && provinceOpt.value ? provinceOpt.text.trim() : '';
+  const wardName = wardOpt && wardOpt.value ? wardOpt.text.trim() : '';
+  if (!provinceName) {
+    appendLog('Vui long chon Tinh/Thanh truoc khi bam Lay vung.');
+    return;
+  }
+
+  // Đóng dropdown gợi ý địa danh (nếu đang mở)
+  placeSearchResults.innerHTML = '';
+  placeSearchResults.classList.remove('active');
+
+  const params = new URLSearchParams();
+  params.set('provinceName', provinceName);
+  if (wardName) params.set('wardName', wardName);
+
+  const prevStatus = statusEl.textContent;
+  statusEl.textContent = 'Dang lay bien gioi...';
+  placeNameInput.disabled = true;
+  applyPlaceBtn.disabled = true;
+  adminProvince.disabled = true;
+  adminWard.disabled = true;
+
+  const res = await fetch(`/api/gadm-boundary?${params.toString()}`);
+
+  placeNameInput.disabled = false;
+  applyPlaceBtn.disabled = false;
+  adminProvince.disabled = false;
+  adminWard.disabled = false;
+  statusEl.textContent = prevStatus;
+
+  if (res.status === 401) {
+    window.location.href = '/login';
+    return;
+  }
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    appendLog(data.error || 'Khong lay duoc bien gioi tu GADM.');
+    currentBoundary = null;
+    clearBoundaryLayer();
+    return;
+  }
+
+  const boundary = data.boundary || null;
+  if (!boundary || !boundary.coordinates) {
+    appendLog('Khong co polygon hop le cho vung da chon.');
+    currentBoundary = null;
+    clearBoundaryLayer();
+    return;
+  }
+
+  currentBoundary = boundary;
+  clearCenter();
+  if (map.getLayer('radius-circle-fill')) {
+    map.removeLayer('radius-circle-fill');
+    map.removeLayer('radius-circle-line');
+    map.removeSource('radius-circle');
+  }
+  setBoundaryLayer(boundary);
+  centerLatInput.value = '';
+  centerLngInput.value = '';
+  radiusInput.value = '';
+  appendLog(`Da dat vung: ${data.display_name || `${wardName ? `${wardName}, ` : ''}${provinceName}`} (GADM level ${data.level || (wardName ? 3 : 1)}).`);
+};
+
+let placeSearchTimer = null;
+placeNameInput.addEventListener('input', () => {
+  clearTimeout(placeSearchTimer);
+  const query = placeNameInput.value.trim();
+  if (query.length < 2) {
+    placeSearchResults.innerHTML = '';
+    placeSearchResults.classList.remove('active');
+    return;
+  }
+  placeSearchTimer = setTimeout(runPlaceSearch, 350);
+});
+placeNameInput.addEventListener('focus', () => {
+  if (lastPlaceResults.length && placeNameInput.value.trim().length >= 2) {
+    runPlaceSearch();
+  }
+});
+
+applyPlaceBtn.addEventListener('click', onLayVungClick);
+placeNameInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    onLayVungClick();
+  }
+  if (e.key === 'Escape') {
+    placeSearchResults.innerHTML = '';
+    placeSearchResults.classList.remove('active');
+  }
+});
+
+document.addEventListener('click', (event) => {
+  if (event.target === placeNameInput) return;
+  if (placeSearchResults.contains(event.target)) return;
+  if (event.target === applyPlaceBtn) return;
+  placeSearchResults.classList.remove('active');
+});
+
 startBtn.addEventListener('click', async () => {
   const keyword = keywordInput.value.trim();
-  const limit = Number.parseInt(limitInput.value, 10);
+  const unlimited = limitUnlimitedInput.checked;
+  const limit = unlimited ? 0 : Number.parseInt(limitInput.value, 10);
   const centerLat = centerLatInput.value.trim();
   const centerLng = centerLngInput.value.trim();
   const radiusKm = radiusInput.value.trim();
+  const parallelTabs = parallelTabsInput ? Number.parseInt(parallelTabsInput.value, 10) : null;
 
-  if (!keyword || !Number.isFinite(limit) || limit <= 0) {
-    appendLog('Vui long nhap tu khoa va so luong hop le.');
+  if (!keyword) {
+    appendLog('Vui long nhap tu khoa.');
+    return;
+  }
+  if (!unlimited && (!Number.isFinite(limit) || limit <= 0)) {
+    appendLog('Vui long nhap so luong hop le hoac chon Khong gioi han.');
     return;
   }
 
@@ -514,16 +1000,19 @@ startBtn.addEventListener('click', async () => {
   logStream.innerHTML = '';
   resetMapMarkers();
   disableExports();
-  setStatus({ state: 'running', total: limit, count: 0 });
+  setStatus({ state: 'running', total: unlimited ? 0 : limit, count: 0 });
 
+  const useBoundary = regionModePlace.checked && currentBoundary;
   const res = await fetch('/api/start', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       keyword,
-      limit,
+      limit: unlimited ? 0 : limit,
       headful: headfulInput.checked,
       captchaApiKey: captchaApiKeyInput?.value?.trim() || null,
+      parallelTabs: Number.isFinite(parallelTabs) && parallelTabs > 0 ? parallelTabs : null,
+      boundary: useBoundary ? currentBoundary : null,
       centerLat: centerLat ? Number(centerLat) : null,
       centerLng: centerLng ? Number(centerLng) : null,
       radiusKm: radiusKm ? Number(radiusKm) : null
@@ -576,6 +1065,16 @@ stream.addEventListener('item', (event) => {
   const data = JSON.parse(event.data || '{}');
   addRow(data.index, data.data || {});
   addPlaceMarker(data.data || {});
+});
+
+// Nhan grid o (hinh chu nhat) tu backend de ve len ban do va biet co bao nhieu o.
+stream.addEventListener('grid', (event) => {
+  const data = JSON.parse(event.data || '{}');
+  const cells = Array.isArray(data.cells) ? data.cells : [];
+  setGridLayers(cells);
+  if (cells.length) {
+    appendLog(`Luoi o quet: ${cells.length} o (zoom 15).`);
+  }
 });
 
 stream.addEventListener('done', (event) => {
