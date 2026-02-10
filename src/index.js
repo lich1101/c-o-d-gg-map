@@ -191,8 +191,8 @@ const radiusToZoom = (radiusKm) => {
   return 9;
 };
 
-/** Kích thước 1 tile ở zoom 15 (độ): 360 / 2^15 (Web Mercator). */
-const TILE_DEG_ZOOM15 = 360 / Math.pow(2, 15);
+/** Kích thước 1 tile ở zoom 18 (độ) dùng cho lưới ô quét. */
+const TILE_DEG_ZOOM_GRID = 360 / Math.pow(2, 18);
 
 /** Lấy bbox [minLng, minLat, maxLng, maxLat] từ boundary GeoJSON. */
 function getBoundaryBbox(boundary) {
@@ -212,15 +212,16 @@ function getBoundaryBbox(boundary) {
 }
 
 /**
- * Chia vùng boundary thành các ô hình chữ nhật theo kích thước tile zoom 15.
+ * Chia vùng boundary thành các ô hình chữ nhật theo kích thước tile zoom (mac dinh: 18).
  * Chỉ giữ ô giao với boundary. Mỗi ô trả về { centerLat, centerLng, radiusKm } để quét.
  * Thứ tự trả về: từ trên xuống dưới (Bắc -> Nam), trong mỗi hàng từ trái qua phải (Tây -> Đông).
  */
-function boundaryToTiledCells(boundary, zoom = 15) {
+function boundaryToTiledCells(boundary, zoom = 18) {
   if (!boundary?.coordinates || (boundary.type !== 'Polygon' && boundary.type !== 'MultiPolygon')) return [];
   const bbox = getBoundaryBbox(boundary);
   if (!bbox) return [];
-  const tileDeg = zoom === 15 ? TILE_DEG_ZOOM15 : 360 / Math.pow(2, zoom);
+  const z = Number.isFinite(zoom) ? zoom : 18;
+  const tileDeg = z === 18 ? TILE_DEG_ZOOM_GRID : 360 / Math.pow(2, z);
   const { minLng, minLat, maxLng, maxLat } = bbox;
   const boundaryFeature =
     boundary.type === 'Polygon'
@@ -269,11 +270,11 @@ function boundaryToTiledCells(boundary, zoom = 15) {
 }
 
 /**
- * Chia hình tròn (centerLat, centerLng, radiusKm) thành các ô chữ nhật zoom 15.
+ * Chia hình tròn (centerLat, centerLng, radiusKm) thành các ô chữ nhật zoom (mặc định: 18).
  * Thực chất: biến hình tròn thành 1 Polygon (turf.circle) rồi tái sử dụng boundaryToTiledCells,
  * nên tâm ô và thứ tự quét giống hệt chế độ vẽ theo boundary.
  */
-function circleToTiledCells(centerLat, centerLng, radiusKm, zoom = 15) {
+function circleToTiledCells(centerLat, centerLng, radiusKm, zoom = 18) {
   if (!Number.isFinite(centerLat) || !Number.isFinite(centerLng) || !Number.isFinite(radiusKm) || radiusKm <= 0) {
     return [];
   }
@@ -318,6 +319,46 @@ const getText = async (page, selectors) => {
   return '';
 };
 
+/** Trích place_id từ URL Google Maps (nếu có). */
+function extractPlaceIdFromMapUrl(url) {
+  if (!url) return null;
+  try {
+    const u = new URL(url);
+    const qp = u.searchParams.get('query_place_id');
+    if (qp) return qp;
+  } catch (_) {
+    // ignore parse error, se thu bang regex ben duoi
+  }
+  try {
+    const m1 = url.match(/!1s([^!]+)!2e[0-9]/);
+    if (m1 && m1[1]) return decodeURIComponent(m1[1]);
+    const m2 = url.match(/!3m1!4b1!4m5!3m4!1s([^!]+)!/);
+    if (m2 && m2[1]) return decodeURIComponent(m2[1]);
+  } catch (_) {
+    // ignore
+  }
+  return null;
+}
+
+/** Chuẩn hoá link Google Maps: nếu có place_id thì thêm query_place_id vào URL. */
+function normalizePlaceUrl(url) {
+  const placeId = extractPlaceIdFromMapUrl(url);
+  if (!placeId) {
+    return { url, placeId: null };
+  }
+  try {
+    const u = new URL(url, 'https://www.google.com');
+    const base = new URL('https://www.google.com/maps/search/');
+    base.searchParams.set('api', '1');
+    base.searchParams.set('query_place_id', placeId);
+    return { url: base.toString(), placeId };
+  } catch (_) {
+    // fallback: them query_place_id truc tiep vao URL goc
+    const sep = url.includes('?') ? '&' : '?';
+    return { url: `${url}${sep}query_place_id=${encodeURIComponent(placeId)}`, placeId };
+  }
+}
+
 /** Trích xuất thông tin place từ DOM (dùng chung cho trang place và panel overlay) */
 const extractPlaceInfoFromDOM = async (page) => {
   const name = await getText(page, [
@@ -340,19 +381,35 @@ const extractPlaceInfoFromDOM = async (page) => {
 
   const reviewCount = await page.evaluate(() => {
     let out = '';
+    // 1) Nut bieu do review (mot so layout cu)
     const btn = document.querySelector('button[jsaction*="pane.reviewChart"]');
     if (btn) {
       const m = (btn.textContent || '').replace(/\s+/g, ' ').match(/(\d+[\d\.\,]*)/);
       if (m) return m[1];
     }
+
+    // 2) Khoi rating chinh: tim so trong dau ngoac, vi du "(59)"
     const ratingBlock = document.querySelector('div.F7nice, [class*="fontBodyMedium"]');
     const blockText = ratingBlock?.textContent || '';
     const inParen = blockText.match(/\((\d+[\d\,\.]*)\)/);
     if (inParen) return inParen[1].replace(/,/g, '');
+
+    // 3) Span role="img" aria-label="59 reviews" (layout moi)
+    const spanImg = document.querySelector('span[role="img"][aria-label*="review"]');
+    if (spanImg) {
+      const aria = spanImg.getAttribute('aria-label') || '';
+      const m = aria.match(/(\d+[\d\,\.]*)\s+reviews?/i);
+      if (m) return m[1].replace(/,/g, '');
+    }
+
+    // 4) Phuong an du phong: bat so tu aria-label tong quat
     const ariaEl = document.querySelector('[aria-label*="đánh giá"], [aria-label*="review"]');
     const aria = ariaEl?.getAttribute('aria-label') || '';
-    const fromAria = aria.match(/(?:dựa trên|based on)\s*(\d+)/i) || aria.match(/(\d+)\s*(?:đánh giá|reviews?)/i);
+    const fromAria =
+      aria.match(/(?:dựa trên|based on)\s*(\d+)/i) ||
+      aria.match(/(\d+)\s*(?:đánh giá|reviews?)/i);
     if (fromAria) return fromAria[1];
+
     return out;
   });
 
@@ -413,13 +470,8 @@ const extractPlaceInfoFromDOM = async (page) => {
     const openingHours = byDataId('oh');
 
     if (address) {
-      address = address
-        .replace(/\s+/g, ' ')
-        .replace(/[\u00A0\u200B-\u200D\uFEFF]/g, ' ')
-        .replace(/\bNg\./g, 'Ngõ')
-        .replace(/\bP\./g, 'Phố')
-        .replace(/\bĐ\./g, 'Đường')
-        .trim();
+      address = address.substring(1);
+      address = address.replace(/[\u00A0\u200B-\u200D\uFEFF]/g, ' ').replace(/\s+/g, ' ').replace(/^[\s\p{P}\p{S}]+/gu, '').replace(/\bNg\./g, 'Ngõ').replace(/\bP\./g, 'Phố').replace(/\bĐ\./g, 'Đường').trim();
     }
 
     return { address, phone, website, plusCode, openingHours };
@@ -432,7 +484,9 @@ const extractPlaceInfoFromDOM = async (page) => {
 const extractPlaceDetails = async (page) => {
   await page.waitForSelector('h1', { timeout: 60000 });
   const { name, category, rating, reviewCount, info } = await extractPlaceInfoFromDOM(page);
-  const mapUrl = page.url();
+  const rawUrl = page.url();
+  const norm = normalizePlaceUrl(rawUrl);
+  const mapUrl = norm.url;
   const { lat, lng } = extractLatLng(mapUrl);
   return {
     name,
@@ -446,7 +500,8 @@ const extractPlaceDetails = async (page) => {
     opening_hours: info.openingHours,
     lat,
     lng,
-    map_url: mapUrl
+    map_url: mapUrl,
+    place_id: norm.placeId || null
   };
 };
 
@@ -459,11 +514,14 @@ const extractFromPanel = async (page, placeUrl) => {
     '[data-item-id="address"]'
   ];
   await Promise.race(
-    panelSelectors.map((sel) => page.waitForSelector(sel, { timeout: 10000 }))
+    panelSelectors.map((sel) => page.waitForSelector(sel, { timeout: 8000 }))
   ).catch(() => {});
-  await sleep(1400);
+  // Panel thường hiển thị khá nhanh, chỉ cần chờ ngắn.
+  await sleep(700);
   const { name, category, rating, reviewCount, info } = await extractPlaceInfoFromDOM(page);
-  const { lat, lng } = extractLatLng(placeUrl);
+  const norm = normalizePlaceUrl(placeUrl);
+  const normUrl = norm.url;
+  const { lat, lng } = extractLatLng(normUrl);
   return {
     name,
     category,
@@ -476,7 +534,8 @@ const extractFromPanel = async (page, placeUrl) => {
     opening_hours: info.openingHours,
     lat,
     lng,
-    map_url: placeUrl
+    map_url: normUrl,
+    place_id: norm.placeId || null
   };
 };
 
@@ -572,28 +631,16 @@ const collectAndExtractStreaming = async (page, job, searchUrl, onProgress, isCa
         : '1 tab: Cuon het danh sach + trich xuat...'
   });
 
-  // Giai doan 1: CHI cuon feed cho den khi khong tai them duoc dia diem nao nua (hoac gap thong bao het danh sach).
-  let lastCount = 0;
-  let stableRounds = 0;
-  for (let round = 0; round < 40; round++) {
+  // Giai doan 1: CHI cuon feed cho den khi Google Maps thong bao "You've reached the end of the list".
+  for (let round = 0; round < 200; round++) {
     if (isCancelled() || job.cancelled || job.results.length >= job.limit) break;
     const links = await getLinksFromFeed(page);
     const count = links.length;
     const atEnd = await hasReachedEndOfList(page);
     broadcast('log', { message: `Dang cuon danh sach... hien co ${count} dia diem trong feed.` });
     if (atEnd) {
-      broadcast('log', { message: 'Google Maps thong bao da het danh sach trong feed.' });
+      broadcast('log', { message: 'Google Maps thong bao da het danh sach trong feed ("You\'ve reached the end of the list").' });
       break;
-    }
-    if (count <= lastCount) {
-      stableRounds += 1;
-      if (stableRounds >= 3) {
-        broadcast('log', { message: 'Cuon nhieu lan nhung khong co dia diem moi. Dung cuon.' });
-        break;
-      }
-    } else {
-      stableRounds = 0;
-      lastCount = count;
     }
     await scrollFeed(page, 2200);
   }
@@ -618,9 +665,10 @@ const collectAndExtractStreaming = async (page, job, searchUrl, onProgress, isCa
     if (visitedLinks.has(link)) continue;
     visitedLinks.add(link);
 
-    try {
-      await clickFeedItemByHref(page, link);
-      await sleep(1600);
+      try {
+        await clickFeedItemByHref(page, link);
+        // Panel load nhanh, giam thoi gian cho de tang toc.
+        await sleep(800);
 
       if (job.captchaApiKey) {
         await detectAndSolveCaptcha(page, job.captchaApiKey);
@@ -645,28 +693,41 @@ const collectAndExtractStreaming = async (page, job, searchUrl, onProgress, isCa
       } else if (hasRadiusFilter) {
         inside = isWithinRadius(Number(detail.lat), Number(detail.lng), job.centerLat, job.centerLng, job.radiusKm);
       }
+
+      const key = `${Number(detail.lat).toFixed(5)}|${Number(detail.lng).toFixed(5)}|${(detail.name || '').slice(0, 80)}`;
+      if (job.seenKeys && job.seenKeys.has(key)) {
+        if (job.skippedDuplicates !== undefined) job.skippedDuplicates++;
+        broadcast('log', { message: '  -> Trung (trong hoac giua cac o), bo qua (chi hien 1 lan tren ban do/bang).' });
+        continue;
+      }
+      if (job.seenKeys) job.seenKeys.add(key);
+
+      const displayTotal = job.unlimited ? 0 : job.limit;
+
       if (!inside) {
+        // Diem ngoai bien gioi / ngoai ban kinh: chi ve mau do tren ban do, khong dua vao bang ket qua.
         broadcast('log', {
           message: hasBoundary
-            ? '  -> Bo qua (nam ngoai bien gioi vung).'
-            : `  -> Bo qua (nam ngoai ban kinh ${job.radiusKm}km).`
+            ? '  -> Ngoai bien gioi vung (se hien mau do, khong dua vao bang).'
+            : `  -> Ngoai ban kinh ${job.radiusKm}km (se hien mau do, khong dua vao bang).`
+        });
+        broadcast('item', {
+          index: null,
+          total: displayTotal,
+          data: { ...detail, inside: false }
         });
       } else {
-        const key = `${Number(detail.lat).toFixed(5)}|${Number(detail.lng).toFixed(5)}|${(detail.name || '').slice(0, 80)}`;
-        if (job.seenKeys && job.seenKeys.has(key)) {
-          if (job.skippedDuplicates !== undefined) job.skippedDuplicates++;
-          broadcast('log', { message: '  -> Trung (trong hoac giua cac o), bo qua.' });
-        } else {
-          if (job.seenKeys) job.seenKeys.add(key);
-          job.results.push(detail);
-          const displayTotal = job.unlimited ? 0 : job.limit;
-          broadcast('log', {
-            message: `[${job.results.length}/${totalLabel}] Trich xuat (tab dang lam tren danh sach da cuon)...`
-          });
-          broadcast('item', { index: job.results.length, total: displayTotal, data: detail });
-          broadcast('status', { state: job.state, total: displayTotal, count: job.results.length });
-          if (onProgress) onProgress(job.results.length);
-        }
+        job.results.push(detail);
+        broadcast('log', {
+          message: `[${job.results.length}/${totalLabel}] Trich xuat (trong vung).`
+        });
+        broadcast('item', {
+          index: job.results.length,
+          total: displayTotal,
+          data: { ...detail, inside: true }
+        });
+        broadcast('status', { state: job.state, total: displayTotal, count: job.results.length });
+        if (onProgress) onProgress(job.results.length);
       }
     } catch (err) {
       broadcast('log', { message: `Khong the lay dia diem: ${err.message}` });
@@ -798,12 +859,13 @@ const runJob = async (job) => {
 
     const hasBoundary = job.boundary && job.boundary.coordinates;
     const defaultRadiusKm = Number.isFinite(job.radiusKm) && job.radiusKm > 0 ? job.radiusKm : 10;
+    const gridZoom = Number.isFinite(job.gridZoom) ? job.gridZoom : 18;
     let cells;
     if (hasBoundary) {
-      cells = boundaryToTiledCells(job.boundary, 15);
+      cells = boundaryToTiledCells(job.boundary, gridZoom);
     } else if (Number.isFinite(job.centerLat) && Number.isFinite(job.centerLng) && Number.isFinite(job.radiusKm) && job.radiusKm > 0) {
-      // Chế độ hình tròn: chia thành nhiều ô chữ nhật zoom 15, quét từ trên xuống dưới, trái sang phải.
-      cells = circleToTiledCells(job.centerLat, job.centerLng, job.radiusKm, 15);
+      // Chế độ hình tròn: chia thành nhiều ô chữ nhật theo gridZoom, quét từ trên xuống dưới, trái sang phải.
+      cells = circleToTiledCells(job.centerLat, job.centerLng, job.radiusKm, gridZoom);
       if (!cells.length) {
         cells = [{ centerLat: job.centerLat, centerLng: job.centerLng, radiusKm: defaultRadiusKm }];
       }
@@ -812,7 +874,8 @@ const runJob = async (job) => {
     }
     job.seenKeys = new Set();
     job.skippedDuplicates = 0;
-    const maxParallel = Math.max(1, Math.min(Number.isFinite(job.parallelTabs) ? job.parallelTabs : 1, 8));
+    // Luon chay 1 tab song song (on dinh hon, de quan sat hon).
+    const maxParallel = 1;
     const onProgress = (count) => broadcast('status', { state: job.state, total: job.unlimited ? 0 : job.limit, count });
     const isCancelled = () => job.cancelled;
 
@@ -821,12 +884,12 @@ const runJob = async (job) => {
         broadcast('log', { message: 'Khong co o nao trong bien gioi. Kiem tra lai vung tim kiem.' });
       } else {
         broadcast('log', {
-          message: `Vung chia ${cells.length} o (zoom 15). Dang quet voi toi da ${maxParallel} tab song song.`
+          message: `Vung chia ${cells.length} o (zoom ${gridZoom}). Dang quet voi toi da ${maxParallel} tab song song.`
         });
       }
     } else if (Number.isFinite(job.centerLat) && Number.isFinite(job.centerLng) && Number.isFinite(job.radiusKm) && job.radiusKm > 0) {
       broadcast('log', {
-        message: `Hinh tron tam (${job.centerLat.toFixed(5)}, ${job.centerLng.toFixed(5)}), R=${job.radiusKm}km duoc chia thanh ${cells.length} o (zoom 15). Dang quet voi toi da ${maxParallel} tab song song.`
+        message: `Hinh tron tam (${job.centerLat.toFixed(5)}, ${job.centerLng.toFixed(5)}), R=${job.radiusKm}km duoc chia thanh ${cells.length} o (zoom ${gridZoom}). Dang quet voi toi da ${maxParallel} tab song song.`
       });
     } else {
       broadcast('log', { message: `Dang quet voi toi da ${maxParallel} tab song song.` });
@@ -841,7 +904,7 @@ const runJob = async (job) => {
         maxLat: c.maxLat,
         maxLng: c.maxLng
       }));
-      broadcast('grid', { cells: gridPayload });
+      broadcast('grid', { cells: gridPayload, zoom: gridZoom });
     } catch (_) {}
 
     const totalCells = cells.length;
@@ -855,6 +918,14 @@ const runJob = async (job) => {
 
         let page;
         try {
+          // Thong bao frontend biet tab nay bat dau quet o nao (de ve diem tam o).
+          broadcast('cellstart', {
+            workerId: workerId + 1,
+            cellIndex: cellIndex + 1,
+            centerLat: cell.centerLat,
+            centerLng: cell.centerLng
+          });
+
           page = await job.browser.newPage();
           page.setDefaultTimeout(60000);
           if (!job.page) job.page = page; // giữ tham chiếu 1 page đầu tiên
@@ -1022,8 +1093,10 @@ app.post('/api/start', async (req, res) => {
   const centerLat = Number.parseFloat(req.body?.centerLat);
   const centerLng = Number.parseFloat(req.body?.centerLng);
   const radiusKm = Number.parseFloat(req.body?.radiusKm);
-  const parallelTabsParam = Number.parseInt(req.body?.parallelTabs, 10);
-  const parallelTabs = Number.isFinite(parallelTabsParam) && parallelTabsParam > 0 ? parallelTabsParam : 1;
+  // So tab song song: luon dung 1 tab de giam nguy co bi chan va de du doan hanh vi cuon/click.
+  const parallelTabs = 1;
+  const gridZoomRaw = Number.parseInt(req.body?.gridZoom, 10);
+  const gridZoom = [16, 17, 18].includes(gridZoomRaw) ? gridZoomRaw : 18;
   const boundary = req.body?.boundary && (req.body.boundary.type === 'Polygon' || req.body.boundary.type === 'MultiPolygon') && req.body.boundary.coordinates
     ? req.body.boundary
     : null;
@@ -1062,6 +1135,7 @@ app.post('/api/start', async (req, res) => {
     centerLat: Number.isFinite(centerLat) ? centerLat : null,
     centerLng: Number.isFinite(centerLng) ? centerLng : null,
     radiusKm: Number.isFinite(radiusKm) ? radiusKm : null,
+    gridZoom,
     parallelTabs,
     state: 'queued',
     results: [],

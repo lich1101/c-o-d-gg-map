@@ -20,6 +20,8 @@ const adminWard = $('adminWard');
 const centerLatInput = $('centerLat');
 const centerLngInput = $('centerLng');
 const radiusInput = $('radiusKm');
+const gridZoomInput = $('gridZoom');
+const includeOutsidePointsInput = $('includeOutsidePoints');
 const parallelTabsInput = $('parallelTabs');
 const headfulInput = $('headful');
 const captchaApiKeyInput = $('captchaApiKey');
@@ -55,6 +57,7 @@ let searchTimer = null;
 let activeSearchId = 0;
 let currentBoundary = null;
 let currentGridCells = [];
+let gridCenterMarkers = [];
 
 const parseNumber = (value) => {
   const num = Number.parseFloat(value);
@@ -336,6 +339,8 @@ const resetMapMarkers = () => {
   markersBounds = null;
   userInteracted = false;
   clearGridLayers();
+  gridCenterMarkers.forEach((m) => m.remove());
+  gridCenterMarkers = [];
 };
 
 const fitResults = () => {
@@ -367,6 +372,22 @@ const clearGridLayers = () => {
       map.removeSource('grid-cells');
     }
   } catch (_) {}
+};
+
+const addGridCenterMarker = ({ centerLat, centerLng, index }) => {
+  if (!map || !Number.isFinite(centerLat) || !Number.isFinite(centerLng)) return;
+  const el = document.createElement('div');
+  el.className = 'grid-center-marker-icon';
+  el.innerHTML = '<div class="grid-center-marker-dot"></div>';
+  const marker = new maplibregl.Marker({ element: el })
+    .setLngLat([centerLng, centerLat])
+    .addTo(map);
+  if (index != null) {
+    marker.setPopup(
+      new maplibregl.Popup({ offset: 8, closeButton: false }).setText(`O #${index}`)
+    );
+  }
+  gridCenterMarkers.push(marker);
 };
 
 const setGridLayers = (cells) => {
@@ -492,7 +513,8 @@ const addPlaceMarker = (data) => {
   if (lat === null || lng === null) return;
 
   const el = document.createElement('div');
-  el.className = 'place-marker-icon';
+  const inside = data && data.inside === false ? false : true;
+  el.className = `place-marker-icon ${inside ? 'inside' : 'outside'}`;
   el.innerHTML = '<div class="place-marker-dot"></div>';
   const marker = new maplibregl.Marker({ element: el })
     .setLngLat([lng, lat])
@@ -768,6 +790,11 @@ function optionValue(item) {
 
 const adminProvinceWrap = $('adminProvinceWrap');
 const adminWardWrap = $('adminWardWrap');
+const adminProvinceFilterInput = $('adminProvinceFilter');
+const adminWardFilterInput = $('adminWardFilter');
+
+let provinceOptions = [];
+let wardOptions = [];
 
 const loadProvinces = async () => {
   if (provincesLoaded) return;
@@ -778,8 +805,9 @@ const loadProvinces = async () => {
     const res = await fetch('/api/vietnam-admin/provinces');
     if (res.status === 401) { window.location.href = '/login'; return; }
     const list = await res.json().catch(() => []);
+    provinceOptions = Array.isArray(list) ? list : [];
     adminProvince.innerHTML = '<option value="">-- Chon tinh/thanh --</option>';
-    (list || []).forEach((p) => {
+    provinceOptions.forEach((p) => {
       const opt = document.createElement('option');
       opt.value = optionValue(p);
       opt.textContent = p.name || '';
@@ -808,8 +836,9 @@ const loadWards = async (provinceCode) => {
     const res = await fetch(`/api/vietnam-admin/wards?provinceName=${encodeURIComponent(provinceName)}`);
     if (res.status === 401) { window.location.href = '/login'; return; }
     const list = await res.json().catch(() => []);
+    wardOptions = Array.isArray(list) ? list : [];
     adminWard.innerHTML = '<option value="">-- Chon phuong/xa (tuy chon) --</option>';
-    (list || []).forEach((w) => {
+    wardOptions.forEach((w) => {
       const opt = document.createElement('option');
       opt.value = optionValue(w);
       opt.textContent = w.name || '';
@@ -831,6 +860,36 @@ function updateRegionPlaceProvinces() {
 }
 adminProvince.addEventListener('change', () => {
   loadWards(adminProvince.value);
+});
+
+// Loc nhanh tinh/thanh theo text trong o tim kiem
+adminProvinceFilterInput?.addEventListener('input', () => {
+  const q = adminProvinceFilterInput.value.trim().toLowerCase();
+  const base = provinceOptions || [];
+  adminProvince.innerHTML = '<option value="">-- Chon tinh/thanh --</option>';
+  base
+    .filter((p) => !q || (p.name || '').toLowerCase().includes(q))
+    .forEach((p) => {
+      const opt = document.createElement('option');
+      opt.value = optionValue(p);
+      opt.textContent = p.name || '';
+      adminProvince.appendChild(opt);
+    });
+});
+
+// Loc nhanh phuong/xa theo text trong o tim kiem
+adminWardFilterInput?.addEventListener('input', () => {
+  const q = adminWardFilterInput.value.trim().toLowerCase();
+  const base = wardOptions || [];
+  adminWard.innerHTML = '<option value="">-- Chon phuong/xa (tuy chon) --</option>';
+  base
+    .filter((w) => !q || (w.name || '').toLowerCase().includes(q))
+    .forEach((w) => {
+      const opt = document.createElement('option');
+      opt.value = optionValue(w);
+      opt.textContent = w.name || '';
+      adminWard.appendChild(opt);
+    });
 });
 
 /** Chỉ gán text vào ô địa danh khi user chọn từ dropdown; không vẽ. */
@@ -985,7 +1044,6 @@ startBtn.addEventListener('click', async () => {
   const centerLat = centerLatInput.value.trim();
   const centerLng = centerLngInput.value.trim();
   const radiusKm = radiusInput.value.trim();
-  const parallelTabs = parallelTabsInput ? Number.parseInt(parallelTabsInput.value, 10) : null;
 
   if (!keyword) {
     appendLog('Vui long nhap tu khoa.');
@@ -1011,7 +1069,7 @@ startBtn.addEventListener('click', async () => {
       limit: unlimited ? 0 : limit,
       headful: headfulInput.checked,
       captchaApiKey: captchaApiKeyInput?.value?.trim() || null,
-      parallelTabs: Number.isFinite(parallelTabs) && parallelTabs > 0 ? parallelTabs : null,
+      gridZoom: gridZoomInput ? Number.parseInt(gridZoomInput.value, 10) : null,
       boundary: useBoundary ? currentBoundary : null,
       centerLat: centerLat ? Number(centerLat) : null,
       centerLng: centerLng ? Number(centerLng) : null,
@@ -1062,9 +1120,27 @@ stream.addEventListener('log', (event) => {
 });
 
 stream.addEventListener('item', (event) => {
-  const data = JSON.parse(event.data || '{}');
-  addRow(data.index, data.data || {});
-  addPlaceMarker(data.data || {});
+  const payload = JSON.parse(event.data || '{}');
+  const rowIndex = payload.index;
+  const record = payload.data || {};
+
+  // Luon ve marker (xanh/doi mau tuy theo inside)
+  addPlaceMarker(record);
+  const includeOutside = includeOutsidePointsInput?.checked;
+
+  // Mac dinh: chi them vao bang neu trong vung (inside !== false).
+  // Neu checkbox duoc bat, ca diem ngoai vung (inside === false) cung se vao bang.
+  const shouldAddToTable = record.inside !== false || includeOutside;
+  if (!shouldAddToTable) return;
+
+  if (rowIndex != null && record.inside !== false) {
+    // Diem trong vung: uu tien dung chi so do backend gui xuong.
+    addRow(rowIndex, record);
+  } else {
+    // Diem ngoai vung hoac khong co index: danh STT theo so dong hien co + 1.
+    const currentRows = resultsBody?.children?.length || 0;
+    addRow(currentRows + 1, record);
+  }
 });
 
 // Nhan grid o (hinh chu nhat) tu backend de ve len ban do va biet co bao nhieu o.
@@ -1073,8 +1149,18 @@ stream.addEventListener('grid', (event) => {
   const cells = Array.isArray(data.cells) ? data.cells : [];
   setGridLayers(cells);
   if (cells.length) {
-    appendLog(`Luoi o quet: ${cells.length} o (zoom 15).`);
+    const zoom = Number.isFinite(data.zoom) ? data.zoom : (gridZoomInput ? Number.parseInt(gridZoomInput.value, 10) : 18);
+    appendLog(`Luoi o quet: ${cells.length} o (zoom ${zoom}).`);
   }
+});
+
+// Hien thi tam tung o khi tab bat dau truy cap URL search.
+stream.addEventListener('cellstart', (event) => {
+  const data = JSON.parse(event.data || '{}');
+  const lat = Number.parseFloat(data.centerLat);
+  const lng = Number.parseFloat(data.centerLng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+  addGridCenterMarker({ centerLat: lat, centerLng: lng, index: data.cellIndex });
 });
 
 stream.addEventListener('done', (event) => {

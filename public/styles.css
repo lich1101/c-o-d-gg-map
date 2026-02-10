@@ -143,6 +143,27 @@ body {
 
 .field-row .field.checkbox { margin-top: 0; }
 
+/* Searchable select (input + select stacked) */
+.search-select {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.search-select input {
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--stroke-soft);
+  background: rgba(17, 24, 39, 0.02);
+  font-size: 13px;
+}
+
+.search-select input:focus-visible {
+  outline: 2px solid var(--accent-soft);
+  outline-offset: 1px;
+  border-color: var(--accent);
+}
+
 .form-section-label {
   margin-top: 8px;
   margin-bottom: 2px;
@@ -542,6 +563,32 @@ body {
   border-radius: 50%;
   box-shadow: 0 2px 8px rgba(255, 106, 61, 0.5);
   transition: transform 0.15s ease;
+}
+
+.place-marker-icon.inside .place-marker-dot {
+  background: #16a34a;
+  box-shadow: 0 2px 8px rgba(22, 163, 74, 0.5);
+}
+
+.place-marker-icon.outside .place-marker-dot {
+  background: #dc2626;
+  box-shadow: 0 2px 8px rgba(220, 38, 38, 0.5);
+}
+
+/* Marker tam o (cell center) */
+.grid-center-marker-icon {
+  background: none !important;
+  border: none !important;
+}
+
+.grid-center-marker-dot {
+  width: 8px;
+  height: 8px;
+  margin: -4px 0 0 -4px;
+  background: #facc15;
+  border: 1px solid #92400e;
+  border-radius: 50%;
+  box-shadow: 0 1px 4px rgba(250, 204, 21, 0.6);
 }
 
 .place-marker-icon:hover .place-marker-dot {

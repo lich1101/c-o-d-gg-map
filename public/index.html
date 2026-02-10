@@ -44,8 +44,12 @@
                 <input id="limit" type="number" min="1" step="1" value="30" />
               </label>
               <label class="field">
-                <span>So tab song song</span>
-                <input id="parallelTabs" type="number" min="1" max="8" step="1" value="1" />
+                <span>Kich co o (zoom)</span>
+                <select id="gridZoom">
+                  <option value="16">16 (o to hon)</option>
+                  <option value="17">17</option>
+                  <option value="18" selected>18 (o nho, chi tiet)</option>
+                </select>
               </label>
               <label class="field checkbox">
                 <input id="limitUnlimited" type="checkbox" />
@@ -61,8 +65,26 @@
             <input type="radio" name="regionMode" value="center" id="regionModeCenter" class="sr-only" checked />
 
             <div id="regionPlaceWrap" class="region-tab-panel region-fields" style="display: none;">
-              <label class="field" id="adminProvinceWrap"><span>Tinh/Thanh</span><select id="adminProvince" class="admin-select" disabled><option value="">Dang tai...</option></select><span class="select-loading" aria-hidden="true"></span></label>
-              <label class="field" id="adminWardWrap"><span>Phuong/Xa</span><select id="adminWard" class="admin-select" disabled><option value="">-- Chon tinh truoc --</option></select><span class="select-loading" aria-hidden="true"></span></label>
+              <label class="field" id="adminProvinceWrap">
+                <span>Tinh/Thanh</span>
+                <div class="search-select">
+                  <input id="adminProvinceFilter" type="text" placeholder="Tim tinh/thanh..." />
+                  <select id="adminProvince" class="admin-select" disabled>
+                    <option value="">Dang tai...</option>
+                  </select>
+                  <span class="select-loading" aria-hidden="true"></span>
+                </div>
+              </label>
+              <label class="field" id="adminWardWrap">
+                <span>Phuong/Xa</span>
+                <div class="search-select">
+                  <input id="adminWardFilter" type="text" placeholder="Tim phuong/xa..." />
+                  <select id="adminWard" class="admin-select" disabled>
+                    <option value="">-- Chon tinh truoc --</option>
+                  </select>
+                  <span class="select-loading" aria-hidden="true"></span>
+                </div>
+              </label>
               <div class="field field-full place-apply-row">
                 <div class="search-box place-input-wrap">
                   <input id="placeNameInput" type="text" placeholder="Hoac go dia danh..." />
@@ -79,6 +101,10 @@
             </div>
 
             <div class="field field-full form-section-label opts-label">Tuy chon</div>
+            <label class="field checkbox field-full">
+              <input id="includeOutsidePoints" type="checkbox" />
+              <span> Dua ca diem ngoai vung vao bang</span>
+            </label>
             <label class="field field-full">
               <span>Link Google Maps</span>
               <div class="input-with-btn">
