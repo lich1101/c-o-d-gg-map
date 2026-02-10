@@ -46,6 +46,8 @@ const resultsBody = $('resultsBody');
 
 let currentState = 'idle';
 let debugMode = true;
+let displayCount = 0;
+let tableRows = [];
 
 const applyDebugMode = (enabled) => {
   debugMode = enabled;
@@ -273,9 +275,33 @@ const appendLog = (message) => {
 
 const clearTable = () => {
   resultsBody.innerHTML = '';
+  displayCount = 0;
+  tableRows = [];
 };
 
 const addRow = (index, data) => {
+  const parsedIndex = Number.isFinite(index) ? index : Number.isFinite(Number(index)) ? Number(index) : null;
+  let displayIndex = parsedIndex;
+  if (displayIndex == null) {
+    displayCount += 1;
+    displayIndex = displayCount;
+  } else {
+    displayCount = Math.max(displayCount, displayIndex);
+  }
+  const rowData = {
+    '#': displayIndex,
+    'Ten': data.name || '',
+    'Danh muc': data.category || '',
+    'Danh gia': data.rating || '',
+    'So review': data.review_count || '',
+    'Dia chi': data.address || '',
+    'Dien thoai': data.phone || '',
+    'Website': data.website || '',
+    'Lat': data.lat || '',
+    'Lng': data.lng || '',
+    'Map URL': data.map_url || ''
+  };
+  tableRows.unshift(rowData);
   const name = escapeHtml(data.name || '');
   const category = escapeHtml(data.category || '');
   const rating = escapeHtml(data.rating || '');
@@ -289,7 +315,7 @@ const addRow = (index, data) => {
 
   const row = document.createElement('tr');
   row.innerHTML = `
-    <td>${index}</td>
+    <td>${displayIndex}</td>
     <td><span class="truncate" title="${name}">${name}</span></td>
     <td><span class="truncate" title="${category}">${category}</span></td>
     <td>${rating}</td>
@@ -302,7 +328,11 @@ const addRow = (index, data) => {
     <td>${mapUrl ? `<a href="${mapUrl}" target="_blank" rel="noopener">Mo</a>` : ''}</td>
     <td class="col-hidden">${mapUrl}</td>
   `;
-  resultsBody.appendChild(row);
+  if (resultsBody.firstChild) {
+    resultsBody.insertBefore(row, resultsBody.firstChild);
+  } else {
+    resultsBody.appendChild(row);
+  }
 };
 
 const disableExports = () => {
@@ -1246,12 +1276,47 @@ logoutBtn?.addEventListener('click', async () => {
 });
 
 exportXlsx.addEventListener('click', () => {
-  window.location.href = '/api/export?format=xlsx';
+  exportTable('xlsx');
 });
 
 exportCsv.addEventListener('click', () => {
-  window.location.href = '/api/export?format=csv';
+  exportTable('csv');
 });
+
+const exportTable = async (format) => {
+  if (!tableRows.length) {
+    appendLog('Khong co du lieu de xuat.');
+    return;
+  }
+  const res = await fetch(`/api/export-table?format=${encodeURIComponent(format)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ rows: tableRows })
+  });
+  if (res.status === 401) {
+    window.location.href = '/login';
+    return;
+  }
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    appendLog(data.error || 'Khong the xuat file.');
+    return;
+  }
+  const blob = await res.blob();
+  const disposition = res.headers.get('Content-Disposition') || '';
+  const match = disposition.match(/filename=\"?([^\";]+)\"?/i);
+  const filename = match ? match[1] : `places.${format === 'csv' ? 'csv' : 'xlsx'}`;
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => {
+    URL.revokeObjectURL(url);
+    a.remove();
+  }, 0);
+};
 
 const stream = new EventSource('/api/stream');
 
@@ -1313,6 +1378,7 @@ stream.addEventListener('done', (event) => {
   const data = JSON.parse(event.data || '{}');
   if (data.cancelled) {
     appendLog('Tien trinh da dung.');
+    if (tableRows.length) enableExports();
   } else if (data.empty) {
     appendLog('Khong co du lieu de xuat.');
   } else {

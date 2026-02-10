@@ -17,7 +17,7 @@ import * as twocaptcha from './twocaptcha.js';
 puppeteer.use(StealthPlugin());
 
 const app = express();
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '10mb' }));
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1216,6 +1216,33 @@ app.get('/api/export', (req, res) => {
   const filePath = format === 'csv' ? currentJob.output.csvPath : currentJob.output.xlsxPath;
 
   res.download(filePath, path.basename(filePath));
+});
+
+app.post('/api/export-table', (req, res) => {
+  const rows = req.body?.rows;
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return res.status(400).json({ error: 'Khong co du lieu de xuat.' });
+  }
+
+  const format = String(req.query.format || 'xlsx').toLowerCase();
+  const stamp = nowStamp();
+  const filename = `places-${stamp}.${format === 'csv' ? 'csv' : 'xlsx'}`;
+
+  const worksheet = xlsx.utils.json_to_sheet(rows);
+  const workbook = xlsx.utils.book_new();
+  xlsx.utils.book_append_sheet(workbook, worksheet, 'places');
+
+  if (format === 'csv') {
+    const csv = xlsx.utils.sheet_to_csv(worksheet);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    return res.send(csv);
+  }
+
+  const buffer = xlsx.write(workbook, { type: 'buffer', bookType: 'xlsx' });
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  return res.send(buffer);
 });
 
 app.get('/api/places', (req, res) => {
