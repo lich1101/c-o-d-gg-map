@@ -10,6 +10,7 @@ const regionCenterWrap = $('regionCenterWrap');
 const regionPlaceWrap = $('regionPlaceWrap');
 const tabByPlace = $('tabByPlace');
 const tabByCircle = $('tabByCircle');
+const tabByDraw = $('tabByDraw');
 const mapCenterControls = $('mapCenterControls');
 const mapCenterNote = $('mapCenterNote');
 const placeNameInput = $('placeNameInput');
@@ -20,6 +21,10 @@ const adminWard = $('adminWard');
 const centerLatInput = $('centerLat');
 const centerLngInput = $('centerLng');
 const radiusInput = $('radiusKm');
+const regionModeDraw = $('regionModeDraw');
+const regionDrawWrap = $('regionDrawWrap');
+const drawStartBtn = $('drawStartBtn');
+const clearDrawBtn = $('clearDrawBtn');
 const gridZoomInput = $('gridZoom');
 const includeOutsidePointsInput = $('includeOutsidePoints');
 const parallelTabsInput = $('parallelTabs');
@@ -31,8 +36,6 @@ const logoutBtn = $('logoutBtn');
 const mapSearchInput = $('mapSearch');
 const searchResults = $('searchResults');
 const locateBtn = $('locateBtn');
-const fitBtn = $('fitBtn');
-const clearCenterBtn = $('clearCenterBtn');
 const mapLinkInput = $('mapLinkInput');
 const applyMapLinkBtn = $('applyMapLinkBtn');
 const exportXlsx = $('exportXlsx');
@@ -72,7 +75,7 @@ const loadConfig = async () => {
 const DEFAULT_CENTER = { lat: 21.028511, lng: 105.804817 };
 const CARTO_STYLE = 'https://basemaps.cartocdn.com/gl/positron-gl-style/style.json';
 let map;
-let placeMarkers = [];
+let placeFeatures = [];
 let centerMarker = null;
 let markersBounds = null;
 let userInteracted = false;
@@ -81,6 +84,12 @@ let activeSearchId = 0;
 let currentBoundary = null;
 let currentGridCells = [];
 let gridCenterMarkers = [];
+let drawControl = null;
+let drawModeActive = false;
+let drawLocked = false;
+let drawSnapshot = null;
+let drawControlAttached = false;
+let mapHovering = false;
 
 const parseNumber = (value) => {
   const num = Number.parseFloat(value);
@@ -263,6 +272,11 @@ const setStatus = ({ state, total = 0, count = 0 }) => {
 
   stopBtn.disabled = state !== 'running';
   startBtn.disabled = state === 'running';
+
+  const running = state === 'running';
+  if (drawStartBtn) drawStartBtn.disabled = running;
+  if (clearDrawBtn) clearDrawBtn.disabled = running;
+  setDrawLocked(running);
 };
 
 const appendLog = (message) => {
@@ -380,8 +394,97 @@ const initMap = () => {
       });
 
       map.addControl(new maplibregl.NavigationControl(), 'top-right');
+      if (map.isStyleLoaded()) ensurePlaceLayers();
+      else map.once('load', ensurePlaceLayers);
+
+      const canvas = map.getCanvas();
+      canvas.addEventListener('mouseenter', () => {
+        mapHovering = true;
+        setDrawCursor(drawModeActive);
+      });
+      canvas.addEventListener('mouseleave', () => {
+        mapHovering = false;
+        setDrawCursor(false);
+      });
+
+      if (window.MapboxDraw) {
+        if (!window.mapboxgl) window.mapboxgl = maplibregl;
+        const drawStyles = [
+          {
+            id: 'gl-draw-polygon-fill',
+            type: 'fill',
+            filter: ['all', ['==', '$type', 'Polygon'], ['!=', 'mode', 'static']],
+            paint: { 'fill-color': '#ff6a3d', 'fill-opacity': 0.12 }
+          },
+          {
+            id: 'gl-draw-polygon-stroke-active',
+            type: 'line',
+            filter: ['all', ['==', '$type', 'Polygon'], ['!=', 'mode', 'static']],
+            paint: { 'line-color': '#ff6a3d', 'line-width': 2 }
+          },
+          {
+            id: 'gl-draw-polygon-fill-static',
+            type: 'fill',
+            filter: ['all', ['==', '$type', 'Polygon'], ['==', 'mode', 'static']],
+            paint: { 'fill-color': '#ff6a3d', 'fill-opacity': 0.08 }
+          },
+          {
+            id: 'gl-draw-polygon-stroke-static',
+            type: 'line',
+            filter: ['all', ['==', '$type', 'Polygon'], ['==', 'mode', 'static']],
+            paint: { 'line-color': '#e85d34', 'line-width': 2 }
+          },
+          {
+            id: 'gl-draw-line',
+            type: 'line',
+            filter: ['all', ['==', '$type', 'LineString'], ['!=', 'mode', 'static']],
+            paint: { 'line-color': '#ff6a3d', 'line-width': 2 }
+          },
+          {
+            id: 'gl-draw-point',
+            type: 'circle',
+            filter: ['all', ['==', '$type', 'Point'], ['!=', 'meta', 'midpoint'], ['!=', 'mode', 'static']],
+            paint: {
+              'circle-color': '#ff6a3d',
+              'circle-radius': 5,
+              'circle-stroke-color': '#fff',
+              'circle-stroke-width': 2
+            }
+          },
+          {
+            id: 'gl-draw-polygon-midpoint',
+            type: 'circle',
+            filter: ['all', ['==', '$type', 'Point'], ['==', 'meta', 'midpoint']],
+            paint: { 'circle-color': '#ff6a3d', 'circle-radius': 3 }
+          }
+        ];
+        drawControl = new MapboxDraw({
+          displayControlsDefault: false,
+          controls: {},
+          styles: drawStyles
+        });
+        map.addControl(drawControl, 'top-left');
+        drawControlAttached = true;
+        map.on('draw.create', syncDrawBoundary);
+        map.on('draw.update', syncDrawBoundary);
+        map.on('draw.delete', syncDrawBoundary);
+        map.on('draw.modechange', (evt) => {
+          const mode = evt?.mode || '';
+          drawModeActive = mode === 'draw_polygon';
+          setDrawCursor(drawModeActive);
+          if (drawModeActive && regionModeDraw && !regionModeDraw.checked) {
+            regionModeDraw.checked = true;
+            regionModeCenter.checked = false;
+            regionModePlace.checked = false;
+            updateRegionModeVisibility();
+          }
+        });
+        setDrawControlsVisible(false);
+        setDrawLocked(currentState === 'running');
+      }
 
       map.on('click', (event) => {
+        if (regionModeDraw?.checked || drawModeActive) return;
         const { lng, lat } = event.lngLat;
         setCenter(lat, lng, { updateInputs: true, fly: true });
       });
@@ -531,8 +634,8 @@ const syncCenterFromInputs = () => {
 };
 
 const resetMapMarkers = () => {
-  placeMarkers.forEach((m) => m.remove());
-  placeMarkers = [];
+  placeFeatures = [];
+  updatePlaceSource();
   markersBounds = null;
   userInteracted = false;
   clearGridLayers();
@@ -569,6 +672,86 @@ const clearGridLayers = () => {
       map.removeSource('grid-cells');
     }
   } catch (_) {}
+};
+
+const updatePlaceSource = () => {
+  if (!map || !map.getSource) return;
+  const source = map.getSource('places');
+  if (!source) return;
+  source.setData({
+    type: 'FeatureCollection',
+    features: placeFeatures
+  });
+};
+
+const ensurePlaceLayers = () => {
+  if (!map || !map.getSource || map.getSource('places')) return;
+  map.addSource('places', {
+    type: 'geojson',
+    data: { type: 'FeatureCollection', features: [] }
+  });
+
+  map.addLayer({
+    id: 'places-inside',
+    type: 'circle',
+    source: 'places',
+    filter: ['==', ['get', 'inside'], true],
+    paint: {
+      'circle-color': '#2f8efb',
+      'circle-radius': 6,
+      'circle-stroke-color': '#ffffff',
+      'circle-stroke-width': 2
+    }
+  });
+
+  map.addLayer({
+    id: 'places-outside',
+    type: 'circle',
+    source: 'places',
+    filter: ['==', ['get', 'inside'], false],
+    paint: {
+      'circle-color': '#f04438',
+      'circle-radius': 6,
+      'circle-stroke-color': '#ffffff',
+      'circle-stroke-width': 2
+    }
+  });
+
+  const showPopup = (feature) => {
+    if (!feature) return;
+    const props = feature.properties || {};
+    const name = escapeHtml(props.name || 'Dia diem');
+    const address = escapeHtml(props.address || '');
+    const category = escapeHtml(props.category || '');
+    const rating = props.rating ? escapeHtml(props.rating) : '—';
+    const popupContent = `
+      <div class="map-popup">
+        <div class="map-popup-title">${name}</div>
+        ${category ? `<div class="map-popup-category">${category}</div>` : ''}
+        ${address ? `<div class="map-popup-address">${address}</div>` : ''}
+        ${rating !== '—' ? `<div class="map-popup-rating">★ ${rating}</div>` : ''}
+      </div>
+    `;
+    new maplibregl.Popup({ offset: 12, closeButton: true })
+      .setLngLat(feature.geometry.coordinates)
+      .setHTML(popupContent)
+      .setMaxWidth('280px')
+      .addTo(map);
+  };
+
+  map.on('click', 'places-inside', (e) => {
+    showPopup(e.features && e.features[0]);
+  });
+  map.on('click', 'places-outside', (e) => {
+    showPopup(e.features && e.features[0]);
+  });
+
+  map.on('mouseenter', 'places-inside', () => { map.getCanvas().style.cursor = 'pointer'; });
+  map.on('mouseleave', 'places-inside', () => { map.getCanvas().style.cursor = ''; });
+  map.on('mouseenter', 'places-outside', () => { map.getCanvas().style.cursor = 'pointer'; });
+  map.on('mouseleave', 'places-outside', () => { map.getCanvas().style.cursor = ''; });
+
+  updatePlaceSource();
 };
 
 const addGridCenterMarker = ({ centerLat, centerLng, index }) => {
@@ -686,6 +869,82 @@ const setBoundaryLayer = (boundary) => {
   else map.once('load', addLayer);
 };
 
+const setDrawControlsVisible = (visible) => {
+  const ctrl = document.querySelector('.mapboxgl-ctrl-top-left');
+  if (ctrl) ctrl.style.display = visible ? 'block' : 'none';
+};
+
+const setDrawCursor = (active) => {
+  if (map && map.getCanvas) {
+    map.getCanvas().style.cursor = active && mapHovering ? 'crosshair' : '';
+  }
+};
+
+const setDrawLocked = (locked) => {
+  drawLocked = locked;
+  if (!drawControl || !map) return;
+  if (locked) {
+    drawModeActive = false;
+    try {
+      drawSnapshot = drawControl.getAll();
+    } catch (_) {}
+    if (drawControlAttached) {
+      try {
+        map.removeControl(drawControl);
+      } catch (_) {}
+      drawControlAttached = false;
+    }
+    setDrawControlsVisible(false);
+    setDrawCursor(false);
+    if (currentBoundary) {
+      setBoundaryLayer(currentBoundary);
+    }
+  } else {
+    if (regionModeDraw?.checked) {
+      clearBoundaryLayer();
+    }
+    if (!drawControlAttached) {
+      try {
+        map.addControl(drawControl, 'top-left');
+      } catch (_) {}
+      drawControlAttached = true;
+    }
+    if (drawSnapshot?.features?.length) {
+      try {
+        drawControl.set(drawSnapshot);
+      } catch (_) {}
+    }
+    setDrawControlsVisible(Boolean(regionModeDraw?.checked));
+  }
+};
+
+const syncDrawBoundary = () => {
+  if (!drawControl) return;
+  const data = drawControl.getAll();
+  const feature = data?.features?.find((f) => f?.geometry?.type === 'Polygon' || f?.geometry?.type === 'MultiPolygon');
+  if (feature?.geometry?.coordinates) {
+    currentBoundary = feature.geometry;
+    clearBoundaryLayer();
+    if (map.getLayer('radius-circle-fill')) {
+      map.removeLayer('radius-circle-fill');
+      map.removeLayer('radius-circle-line');
+    }
+  } else {
+    currentBoundary = null;
+    clearBoundaryLayer();
+  }
+};
+
+const clearDrawSelection = () => {
+  if (drawControl) {
+    try {
+      drawControl.deleteAll();
+    } catch (_) {}
+  }
+  currentBoundary = null;
+  clearBoundaryLayer();
+};
+
 const addPlaceMarker = (data) => {
   let lat = parseNumber(data.lat);
   let lng = parseNumber(data.lng);
@@ -709,30 +968,22 @@ const addPlaceMarker = (data) => {
 
   if (lat === null || lng === null) return;
 
-  const el = document.createElement('div');
   const inside = data && data.inside === false ? false : true;
-  el.className = `place-marker-icon ${inside ? 'inside' : 'outside'}`;
-  el.innerHTML = '<div class="place-marker-dot"></div>';
-  const marker = new maplibregl.Marker({ element: el })
-    .setLngLat([lng, lat])
-    .addTo(map);
-
-  const name = escapeHtml(data.name || 'Dia diem');
-  const address = escapeHtml(data.address || '');
-  const category = escapeHtml(data.category || '');
-  const rating = data.rating ? escapeHtml(data.rating) : '—';
-  const popupContent = `
-    <div class="map-popup">
-      <div class="map-popup-title">${name}</div>
-      ${category ? `<div class="map-popup-category">${category}</div>` : ''}
-      ${address ? `<div class="map-popup-address">${address}</div>` : ''}
-      ${rating !== '—' ? `<div class="map-popup-rating">★ ${rating}</div>` : ''}
-    </div>
-  `;
-  const popup = new maplibregl.Popup({ offset: 12, closeButton: true })
-    .setHTML(popupContent)
-    .setMaxWidth('280px');
-  marker.setPopup(popup);
+  placeFeatures.push({
+    type: 'Feature',
+    properties: {
+      inside,
+      name: data.name || 'Dia diem',
+      address: data.address || '',
+      category: data.category || '',
+      rating: data.rating || ''
+    },
+    geometry: {
+      type: 'Point',
+      coordinates: [lng, lat]
+    }
+  });
+  updatePlaceSource();
 
   if (!markersBounds) {
     markersBounds = [[lng, lat], [lng, lat]];
@@ -742,8 +993,6 @@ const addPlaceMarker = (data) => {
     markersBounds[1][0] = Math.max(markersBounds[1][0], lng);
     markersBounds[1][1] = Math.max(markersBounds[1][1], lat);
   }
-  placeMarkers.push(marker);
-
   if (!userInteracted && !centerMarker) {
     const singlePoint = markersBounds[0][0] === markersBounds[1][0] && markersBounds[0][1] === markersBounds[1][1];
     if (singlePoint) {
@@ -864,7 +1113,7 @@ document.addEventListener('click', (event) => {
   clearSearchResults();
 });
 
-locateBtn.addEventListener('click', () => {
+locateBtn?.addEventListener('click', () => {
   if (!navigator.geolocation) {
     appendLog('Trinh duyet khong ho tro dinh vi.');
     return;
@@ -892,17 +1141,7 @@ locateBtn.addEventListener('click', () => {
   );
 });
 
-fitBtn.addEventListener('click', () => {
-  fitResults();
-});
-
-clearCenterBtn.addEventListener('click', () => {
-  centerLatInput.value = '';
-  centerLngInput.value = '';
-  mapLinkInput.value = '';
-  clearCenter();
-  updateRadiusCircle();
-});
+// Removed locate button UI for simpler map controls.
 
 const applyMapLink = async () => {
   const link = mapLinkInput.value.trim();
@@ -944,6 +1183,27 @@ mapLinkInput?.addEventListener('keydown', (e) => {
   }
 });
 
+clearDrawBtn?.addEventListener('click', () => {
+  if (drawLocked) {
+    appendLog('Dang quet, khong the xoa vung ve.');
+    return;
+  }
+  clearDrawSelection();
+});
+
+drawStartBtn?.addEventListener('click', () => {
+  if (drawLocked) {
+    appendLog('Dang quet, tam khoa chinh sua vung ve.');
+    return;
+  }
+  if (!drawControl) return;
+  try {
+    drawControl.changeMode('draw_polygon');
+    drawModeActive = true;
+    setDrawCursor(true);
+  } catch (_) {}
+});
+
 const updateLimitFieldVisibility = () => {
   const unlimited = limitModeSelect?.value === 'unlimited';
   limitFieldWrap.style.display = unlimited ? 'none' : '';
@@ -953,28 +1213,49 @@ updateLimitFieldVisibility();
 
 const updateRegionModeVisibility = () => {
   const byPlace = regionModePlace.checked;
-  regionCenterWrap.style.display = byPlace ? 'none' : 'grid';
+  const byDraw = regionModeDraw?.checked;
+  regionCenterWrap.style.display = byPlace || byDraw ? 'none' : 'grid';
   regionPlaceWrap.style.display = byPlace ? 'grid' : 'none';
+  if (regionDrawWrap) regionDrawWrap.style.display = byDraw ? 'grid' : 'none';
   if (tabByPlace) tabByPlace.classList.toggle('active', byPlace);
   if (tabByPlace) tabByPlace.setAttribute('aria-selected', byPlace ? 'true' : 'false');
-  if (tabByCircle) tabByCircle.classList.toggle('active', !byPlace);
-  if (tabByCircle) tabByCircle.setAttribute('aria-selected', !byPlace ? 'true' : 'false');
+  if (tabByCircle) tabByCircle.classList.toggle('active', !byPlace && !byDraw);
+  if (tabByCircle) tabByCircle.setAttribute('aria-selected', !byPlace && !byDraw ? 'true' : 'false');
+  if (tabByDraw) tabByDraw.classList.toggle('active', byDraw);
+  if (tabByDraw) tabByDraw.setAttribute('aria-selected', byDraw ? 'true' : 'false');
   if (mapCenterControls) mapCenterControls.style.display = byPlace ? 'none' : 'flex';
-  if (mapCenterNote) mapCenterNote.style.display = byPlace ? 'none' : 'block';
-  if (!byPlace) {
-    currentBoundary = null;
+  if (mapCenterNote) mapCenterNote.style.display = byPlace || byDraw ? 'none' : 'block';
+  document.body.classList.toggle('draw-mode', Boolean(byDraw));
+  setDrawControlsVisible(Boolean(byDraw) && !drawLocked);
+  setDrawCursor(Boolean(byDraw) && !drawLocked);
+  if (byDraw) {
     clearBoundaryLayer();
+    if (map && map.getLayer && map.getLayer('radius-circle-fill')) {
+      map.removeLayer('radius-circle-fill');
+      map.removeLayer('radius-circle-line');
+    }
+  } else {
+    drawModeActive = false;
+    setDrawCursor(false);
   }
 };
 
 tabByPlace.addEventListener('click', () => {
   regionModePlace.checked = true;
   regionModeCenter.checked = false;
+  if (regionModeDraw) regionModeDraw.checked = false;
   updateRegionModeVisibility();
   updateRegionPlaceProvinces();
 });
 tabByCircle.addEventListener('click', () => {
   regionModeCenter.checked = true;
+  regionModePlace.checked = false;
+  if (regionModeDraw) regionModeDraw.checked = false;
+  updateRegionModeVisibility();
+});
+tabByDraw?.addEventListener('click', () => {
+  if (regionModeDraw) regionModeDraw.checked = true;
+  regionModeCenter.checked = false;
   regionModePlace.checked = false;
   updateRegionModeVisibility();
 });
@@ -1229,6 +1510,10 @@ startBtn.addEventListener('click', async () => {
     appendLog('Vui long nhap so luong hop le hoac chon Khong gioi han.');
     return;
   }
+  if (regionModeDraw?.checked && !currentBoundary) {
+    appendLog('Vui long ve vung tren ban do truoc khi bat dau.');
+    return;
+  }
 
   clearTable();
   logStream.innerHTML = '';
@@ -1236,7 +1521,7 @@ startBtn.addEventListener('click', async () => {
   disableExports();
   setStatus({ state: 'running', total: unlimited ? 0 : limit, count: 0 });
 
-  const useBoundary = regionModePlace.checked && currentBoundary;
+  const useBoundary = (regionModePlace.checked || regionModeDraw?.checked) && currentBoundary;
   const res = await fetch('/api/start', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

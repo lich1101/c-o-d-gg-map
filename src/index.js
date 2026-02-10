@@ -600,26 +600,34 @@ const clickFeedItemByHref = async (page, href) => {
  * Cuộn feed để tải thêm địa điểm
  * Google Maps: feed nằm trong scrollable pane. Thử nhiều cách: scroll feed, scroll pane cha, Page Down
  */
-const scrollFeed = async (page, waitMs = 1800) => {
-  await page.evaluate(() => {
+const scrollFeed = async (page, waitMs = 300, boost = false) => {
+  await page.evaluate((repeat) => {
     const feed = document.querySelector('div[role="feed"]');
     if (feed) {
-      feed.scrollBy(0, feed.scrollHeight);
-      const scrollParent = feed.closest('[style*="overflow"]') || feed.parentElement;
-      if (scrollParent && scrollParent.scrollHeight > scrollParent.clientHeight) {
-        scrollParent.scrollTop = scrollParent.scrollHeight;
+      const parent = feed.closest('[style*="overflow"]') || feed.parentElement;
+      for (let i = 0; i < repeat; i++) {
+        feed.scrollBy(0, feed.scrollHeight);
+        if (parent && parent.scrollHeight > parent.clientHeight) {
+          parent.scrollTop = parent.scrollHeight;
+        }
       }
     }
-  });
-  await sleep(400);
+  }, boost ? 3 : 1);
+  await sleep(60);
   try {
     const feed = await page.$('div[role="feed"]');
     if (feed) {
       await feed.focus();
-      await page.keyboard.press('PageDown');
+      const times = boost ? 3 : 1;
+      for (let i = 0; i < times; i++) {
+        await page.keyboard.press('PageDown');
+      }
     }
   } catch (_) {}
-  await sleep(waitMs - 400);
+  try {
+    await page.mouse.wheel({ deltaY: boost ? 2400 : 1200 });
+  } catch (_) {}
+  await sleep(waitMs);
 };
 
 /**
@@ -645,7 +653,7 @@ const collectAndExtractStreaming = async (page, job, searchUrl, onProgress, isCa
   });
 
   // Giai doan 1: CHI cuon feed cho den khi Google Maps thong bao "You've reached the end of the list".
-  for (let round = 0; round < 200; round++) {
+  for (;;) {
     if (isCancelled() || job.cancelled || job.results.length >= job.limit) break;
     const links = await getLinksFromFeed(page);
     const count = links.length;
@@ -655,7 +663,7 @@ const collectAndExtractStreaming = async (page, job, searchUrl, onProgress, isCa
       broadcast('log', { message: 'Google Maps thong bao da het danh sach trong feed ("You\'ve reached the end of the list").' });
       break;
     }
-    await scrollFeed(page, 2200);
+    await scrollFeed(page, 300, true);
   }
 
   // Giai doan 2: CHI click vao cac item trong danh sach da duoc cuon day du.
