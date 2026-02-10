@@ -32,6 +32,11 @@ dotenv.config({ path: path.join(ROOT_DIR, '.env') });
 const APP_USER = process.env.APP_USER || 'admin';
 const APP_PASS = process.env.APP_PASS || '123456';
 const API_KEY = process.env.API_KEY || crypto.randomBytes(16).toString('hex');
+const DEBUG_MODE = (() => {
+  const raw = String(process.env.DEBUG_MODE || '').trim().toLowerCase();
+  if (!raw) return true;
+  return !['0', 'false', 'no', 'off'].includes(raw);
+})();
 
 if (!process.env.API_KEY) {
   console.log(`API key (tu dong tao): ${API_KEY}`);
@@ -319,6 +324,11 @@ const getText = async (page, selectors) => {
   return '';
 };
 
+const stripUrlParams = (url) => {
+  if (!url) return '';
+  return String(url).split('#')[0].split('?')[0];
+};
+
 /** Trích place_id từ URL Google Maps (nếu có). */
 function extractPlaceIdFromMapUrl(url) {
   if (!url) return null;
@@ -342,20 +352,21 @@ function extractPlaceIdFromMapUrl(url) {
 
 /** Chuẩn hoá link Google Maps: nếu có place_id thì thêm query_place_id vào URL. */
 function normalizePlaceUrl(url) {
+  const cleanUrl = stripUrlParams(url);
   const placeId = extractPlaceIdFromMapUrl(url);
   if (!placeId) {
-    return { url, placeId: null };
+    return { url: cleanUrl || url, placeId: null, cleanUrl };
   }
   try {
     const u = new URL(url, 'https://www.google.com');
     const base = new URL('https://www.google.com/maps/search/');
     base.searchParams.set('api', '1');
     base.searchParams.set('query_place_id', placeId);
-    return { url: base.toString(), placeId };
+    return { url: base.toString(), placeId, cleanUrl };
   } catch (_) {
     // fallback: them query_place_id truc tiep vao URL goc
-    const sep = url.includes('?') ? '&' : '?';
-    return { url: `${url}${sep}query_place_id=${encodeURIComponent(placeId)}`, placeId };
+    const sep = String(url || '').includes('?') ? '&' : '?';
+    return { url: `${url}${sep}query_place_id=${encodeURIComponent(placeId)}`, placeId, cleanUrl };
   }
 }
 
@@ -554,6 +565,8 @@ const hasReachedEndOfList = async (page) => {
   });
 };
 
+const normalizeFeedHref = (href) => stripUrlParams(href);
+
 /**
  * Lấy danh sách link từ feed hiện tại (chưa scroll)
  */
@@ -561,7 +574,7 @@ const getLinksFromFeed = async (page) => {
   const links = await page.$$eval('div[role="feed"] a[href*="/maps/place/"]', (els) =>
     els.map((e) => e.href)
   );
-  return links.map((l) => l.split('&')[0]);
+  return links.map((l) => normalizeFeedHref(l));
 };
 
 /**
@@ -571,7 +584,7 @@ const clickFeedItemByHref = async (page, href) => {
   const clicked = await page.evaluate((targetHref) => {
     const links = document.querySelectorAll('div[role="feed"] a[href*="/maps/place/"]');
     for (const a of links) {
-      const normalized = a.href.split('&')[0];
+      const normalized = a.href.split('#')[0].split('?')[0];
       if (normalized === targetHref) {
         a.scrollIntoView({ block: 'center' });
         a.click();
@@ -656,19 +669,38 @@ const collectAndExtractStreaming = async (page, job, searchUrl, onProgress, isCa
     return;
   }
 
+  const uniqueLinks = [];
+  let skippedByLink = 0;
+  for (const link of allLinks) {
+    const norm = normalizePlaceUrl(link);
+    const key = norm.placeId ? `pid:${norm.placeId}` : `url:${norm.cleanUrl || norm.url}`;
+    if (job.seenPlaceKeys && job.seenPlaceKeys.has(key)) {
+      skippedByLink++;
+      continue;
+    }
+    if (job.seenPlaceKeys) job.seenPlaceKeys.add(key);
+    uniqueLinks.push({ href: link, key });
+  }
+
+  if (skippedByLink > 0 && job.skippedDuplicates !== undefined) {
+    job.skippedDuplicates += skippedByLink;
+    broadcast('log', { message: `Da loc bo ${skippedByLink} diem trung tu danh sach feed (chua can click).` });
+  }
+
   const totalLabel = job.unlimited ? '∞' : job.limit;
 
-  for (const link of allLinks) {
+  for (const item of uniqueLinks) {
+    const link = item.href;
     if (job.cancelled || isCancelled()) break;
     if (job.results.length >= job.limit) break;
 
     if (visitedLinks.has(link)) continue;
     visitedLinks.add(link);
 
-      try {
-        await clickFeedItemByHref(page, link);
-        // Panel load nhanh, giam thoi gian cho de tang toc.
-        await sleep(800);
+    try {
+      await clickFeedItemByHref(page, link);
+      // Panel load nhanh, giam thoi gian cho de tang toc.
+      await sleep(800);
 
       if (job.captchaApiKey) {
         await detectAndSolveCaptcha(page, job.captchaApiKey);
@@ -730,6 +762,7 @@ const collectAndExtractStreaming = async (page, job, searchUrl, onProgress, isCa
         if (onProgress) onProgress(job.results.length);
       }
     } catch (err) {
+      if (job.seenPlaceKeys && item?.key) job.seenPlaceKeys.delete(item.key);
       broadcast('log', { message: `Khong the lay dia diem: ${err.message}` });
     }
   }
@@ -748,6 +781,7 @@ const clients = new Set();
 const sessions = new Map();
 
 const broadcast = (event, payload) => {
+  if (!DEBUG_MODE && event === 'log') return;
   const data = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
   for (const res of clients) {
     res.write(data);
@@ -873,6 +907,7 @@ const runJob = async (job) => {
       cells = [{ centerLat: job.centerLat, centerLng: job.centerLng, radiusKm: defaultRadiusKm }];
     }
     job.seenKeys = new Set();
+    job.seenPlaceKeys = new Set();
     job.skippedDuplicates = 0;
     // Luon chay 1 tab song song (on dinh hon, de quan sat hon).
     const maxParallel = 1;
@@ -946,6 +981,14 @@ const runJob = async (job) => {
             if (!job.cancelled && job.results.length < job.limit) {
               const detail = await extractPlaceDetails(page);
               if (detail?.name) {
+                const norm = normalizePlaceUrl(detail.map_url || searchUrl);
+                const placeKey = norm.placeId ? `pid:${norm.placeId}` : `url:${norm.cleanUrl || norm.url}`;
+                if (job.seenPlaceKeys && job.seenPlaceKeys.has(placeKey)) {
+                  if (job.skippedDuplicates !== undefined) job.skippedDuplicates++;
+                  broadcast('log', { message: '  -> Trung (da co trong danh sach), bo qua.' });
+                  continue;
+                }
+                if (job.seenPlaceKeys) job.seenPlaceKeys.add(placeKey);
                 const key = `${Number(detail.lat).toFixed(5)}|${Number(detail.lng).toFixed(5)}|${(detail.name || '').slice(0, 80)}`;
                 if (!job.seenKeys.has(key)) {
                   job.seenKeys.add(key);
@@ -1053,6 +1096,10 @@ app.get('/', (req, res) => {
   res.sendFile(path.join(PUBLIC_DIR, 'index.html'));
 });
 
+app.get('/api/config', (req, res) => {
+  res.json({ debugMode: DEBUG_MODE });
+});
+
 app.get('/api/stream', (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
@@ -1085,7 +1132,7 @@ app.post('/api/start', async (req, res) => {
   const limitParam = Number.parseInt(req.body?.limit, 10);
   const unlimited = limitParam === 0;
   const limit = unlimited ? Number.MAX_SAFE_INTEGER : limitParam;
-  const headful = Boolean(req.body?.headful);
+  const headful = DEBUG_MODE ? Boolean(req.body?.headful) : false;
   const captchaApiKey =
     String(req.body?.captchaApiKey || '').trim() ||
     String(process.env.TWOCAPTCHA_API_KEY || '').trim() ||
@@ -1401,8 +1448,9 @@ app.get('/api/vietnam-admin/provinces', async (req, res) => {
         const p = fe.properties || {};
         const name = (p.NAME_1 || p.VARNAME_1 || '').trim();
         if (!name) return null;
-        const code = (p.ISO_1 || p.HASC_1 || p.GID_1 || '').trim();
-        return { name, code: code || name };
+        let code = (p.GID_1 || p.HASC_1 || p.ISO_1 || '').trim();
+        if (!code || code.toUpperCase() === 'NA') code = name;
+        return { name, code };
       })
       .filter(Boolean)
       .sort((a, b) => (a.name || '').localeCompare(b.name || '', 'vi'));

@@ -2,7 +2,7 @@ const $ = (id) => document.getElementById(id);
 
 const keywordInput = $('keyword');
 const limitInput = $('limit');
-const limitUnlimitedInput = $('limitUnlimited');
+const limitModeSelect = $('limitMode');
 const limitFieldWrap = $('limitFieldWrap');
 const regionModeCenter = $('regionModeCenter');
 const regionModePlace = $('regionModePlace');
@@ -45,6 +45,27 @@ const logStream = $('logStream');
 const resultsBody = $('resultsBody');
 
 let currentState = 'idle';
+let debugMode = true;
+
+const applyDebugMode = (enabled) => {
+  debugMode = enabled;
+  document.body.classList.toggle('debug-off', !enabled);
+  if (headfulInput) {
+    headfulInput.checked = enabled ? headfulInput.checked : false;
+    headfulInput.disabled = !enabled;
+  }
+};
+
+const loadConfig = async () => {
+  try {
+    const res = await fetch('/api/config');
+    if (res.status === 401) { window.location.href = '/login'; return; }
+    const data = await res.json().catch(() => ({}));
+    applyDebugMode(data.debugMode !== false);
+  } catch (_) {
+    // Neu khong lay duoc config, giu nguyen che do mac dinh.
+  }
+};
 
 const DEFAULT_CENTER = { lat: 21.028511, lng: 105.804817 };
 const CARTO_STYLE = 'https://basemaps.cartocdn.com/gl/positron-gl-style/style.json';
@@ -82,6 +103,151 @@ const escapeHtml = (value) => {
     .replace(/>/g, '&gt;')
     .replace(/\"/g, '&quot;')
     .replace(/'/g, '&#39;');
+};
+
+const comboSelects = new Map();
+
+const createComboSelect = (selectEl, { searchable = false, searchPlaceholder = 'Tim...' } = {}) => {
+  if (!selectEl) return null;
+  if (comboSelects.has(selectEl)) return comboSelects.get(selectEl);
+
+  const wrapper = document.createElement('div');
+  wrapper.className = 'combo-select';
+  selectEl.parentNode.insertBefore(wrapper, selectEl);
+  wrapper.appendChild(selectEl);
+  selectEl.classList.add('combo-native');
+
+  const display = document.createElement('button');
+  display.type = 'button';
+  display.className = 'combo-display';
+  display.setAttribute('aria-haspopup', 'listbox');
+  display.setAttribute('aria-expanded', 'false');
+
+  const displayText = document.createElement('span');
+  displayText.className = 'combo-text';
+  const displayChevron = document.createElement('span');
+  displayChevron.className = 'combo-chevron';
+  display.append(displayText, displayChevron);
+  wrapper.appendChild(display);
+
+  const dropdown = document.createElement('div');
+  dropdown.className = 'combo-dropdown';
+
+  let searchInput = null;
+  if (searchable) {
+    const searchWrap = document.createElement('div');
+    searchWrap.className = 'combo-search-wrap';
+    searchInput = document.createElement('input');
+    searchInput.type = 'text';
+    searchInput.className = 'combo-search';
+    searchInput.placeholder = searchPlaceholder;
+    searchWrap.appendChild(searchInput);
+    dropdown.appendChild(searchWrap);
+  }
+
+  const optionsEl = document.createElement('div');
+  optionsEl.className = 'combo-options';
+  dropdown.appendChild(optionsEl);
+  wrapper.appendChild(dropdown);
+
+  const updateDisplay = () => {
+    const selected = selectEl.options[selectEl.selectedIndex];
+    const text = selected?.textContent?.trim() || '';
+    displayText.textContent = text || '--';
+  };
+
+  const rebuildOptions = () => {
+    const filter = searchInput ? searchInput.value.trim().toLowerCase() : '';
+    const options = Array.from(selectEl.options || []);
+    optionsEl.innerHTML = '';
+
+    const matches = options.filter((opt) => {
+      const text = (opt.textContent || '').toLowerCase();
+      return !filter || text.includes(filter);
+    });
+
+    if (!matches.length) {
+      const empty = document.createElement('div');
+      empty.className = 'combo-empty';
+      empty.textContent = 'Khong tim thay.';
+      optionsEl.appendChild(empty);
+      return;
+    }
+
+    matches.forEach((opt) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'combo-option';
+      btn.textContent = opt.textContent || '';
+      if (opt.value === selectEl.value) btn.classList.add('selected');
+      if (!opt.value) btn.classList.add('placeholder');
+      if (opt.disabled) btn.disabled = true;
+      btn.addEventListener('click', () => {
+        if (btn.disabled) return;
+        selectEl.value = opt.value;
+        selectEl.dispatchEvent(new Event('change', { bubbles: true }));
+        updateDisplay();
+        setOpen(false);
+      });
+      optionsEl.appendChild(btn);
+    });
+  };
+
+  const setOpen = (open) => {
+    if (open && selectEl.disabled) return;
+    wrapper.classList.toggle('open', open);
+    display.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) {
+      if (searchInput) {
+        searchInput.value = '';
+        requestAnimationFrame(() => searchInput.focus());
+      }
+      rebuildOptions();
+    }
+  };
+
+  const updateDisabled = () => {
+    wrapper.classList.toggle('is-disabled', selectEl.disabled);
+    display.disabled = selectEl.disabled;
+  };
+
+  display.addEventListener('click', () => {
+    if (selectEl.disabled) return;
+    setOpen(!wrapper.classList.contains('open'));
+  });
+
+  if (searchInput) {
+    searchInput.addEventListener('input', rebuildOptions);
+  }
+
+  selectEl.addEventListener('change', () => {
+    updateDisplay();
+    rebuildOptions();
+  });
+
+  document.addEventListener('click', (event) => {
+    if (!wrapper.contains(event.target)) setOpen(false);
+  });
+
+  updateDisabled();
+  updateDisplay();
+  rebuildOptions();
+
+  const api = {
+    refresh: () => {
+      updateDisabled();
+      updateDisplay();
+      rebuildOptions();
+    },
+    close: () => setOpen(false)
+  };
+
+  comboSelects.set(selectEl, api);
+  return api;
+};
+
+const refreshComboSelect = (selectEl) => {
+  comboSelects.get(selectEl)?.refresh();
 };
 
 const setStatus = ({ state, total = 0, count = 0 }) => {
@@ -134,6 +300,7 @@ const addRow = (index, data) => {
     <td>${lat}</td>
     <td>${lng}</td>
     <td>${mapUrl ? `<a href="${mapUrl}" target="_blank" rel="noopener">Mo</a>` : ''}</td>
+    <td class="col-hidden">${mapUrl}</td>
   `;
   resultsBody.appendChild(row);
 };
@@ -748,9 +915,10 @@ mapLinkInput?.addEventListener('keydown', (e) => {
 });
 
 const updateLimitFieldVisibility = () => {
-  limitFieldWrap.style.display = limitUnlimitedInput.checked ? 'none' : '';
+  const unlimited = limitModeSelect?.value === 'unlimited';
+  limitFieldWrap.style.display = unlimited ? 'none' : '';
 };
-limitUnlimitedInput.addEventListener('change', updateLimitFieldVisibility);
+limitModeSelect?.addEventListener('change', updateLimitFieldVisibility);
 updateLimitFieldVisibility();
 
 const updateRegionModeVisibility = () => {
@@ -790,8 +958,11 @@ function optionValue(item) {
 
 const adminProvinceWrap = $('adminProvinceWrap');
 const adminWardWrap = $('adminWardWrap');
-const adminProvinceFilterInput = $('adminProvinceFilter');
-const adminWardFilterInput = $('adminWardFilter');
+
+createComboSelect(gridZoomInput, { searchable: false });
+createComboSelect(limitModeSelect, { searchable: false });
+createComboSelect(adminProvince, { searchable: true, searchPlaceholder: 'Tim tinh/thanh...' });
+createComboSelect(adminWard, { searchable: true, searchPlaceholder: 'Tim phuong/xa...' });
 
 let provinceOptions = [];
 let wardOptions = [];
@@ -801,6 +972,7 @@ const loadProvinces = async () => {
   adminProvince.disabled = true;
   adminProvinceWrap?.classList.add('loading');
   adminProvince.innerHTML = '<option value="">Dang tai...</option>';
+  refreshComboSelect(adminProvince);
   try {
     const res = await fetch('/api/vietnam-admin/provinces');
     if (res.status === 401) { window.location.href = '/login'; return; }
@@ -820,16 +992,19 @@ const loadProvinces = async () => {
     adminProvince.innerHTML = '<option value="">Loi tai danh sach</option>';
   }
   adminProvinceWrap?.classList.remove('loading');
+  refreshComboSelect(adminProvince);
 };
 
 const loadWards = async (provinceCode) => {
   adminWard.disabled = true;
   adminWardWrap?.classList.add('loading');
   adminWard.innerHTML = '<option value="">Dang tai...</option>';
+  refreshComboSelect(adminWard);
   const provinceName = adminProvince.options[adminProvince.selectedIndex]?.textContent?.trim() || '';
   if (!provinceCode || !provinceName || provinceName.startsWith('--')) {
     adminWardWrap?.classList.remove('loading');
     adminWard.innerHTML = '<option value="">-- Chon tinh truoc --</option>';
+    refreshComboSelect(adminWard);
     return;
   }
   try {
@@ -850,6 +1025,7 @@ const loadWards = async (provinceCode) => {
     adminWard.innerHTML = '<option value="">Loi tai danh sach</option>';
   }
   adminWardWrap?.classList.remove('loading');
+  refreshComboSelect(adminWard);
 };
 
 let provincesLoaded = false;
@@ -860,36 +1036,6 @@ function updateRegionPlaceProvinces() {
 }
 adminProvince.addEventListener('change', () => {
   loadWards(adminProvince.value);
-});
-
-// Loc nhanh tinh/thanh theo text trong o tim kiem
-adminProvinceFilterInput?.addEventListener('input', () => {
-  const q = adminProvinceFilterInput.value.trim().toLowerCase();
-  const base = provinceOptions || [];
-  adminProvince.innerHTML = '<option value="">-- Chon tinh/thanh --</option>';
-  base
-    .filter((p) => !q || (p.name || '').toLowerCase().includes(q))
-    .forEach((p) => {
-      const opt = document.createElement('option');
-      opt.value = optionValue(p);
-      opt.textContent = p.name || '';
-      adminProvince.appendChild(opt);
-    });
-});
-
-// Loc nhanh phuong/xa theo text trong o tim kiem
-adminWardFilterInput?.addEventListener('input', () => {
-  const q = adminWardFilterInput.value.trim().toLowerCase();
-  const base = wardOptions || [];
-  adminWard.innerHTML = '<option value="">-- Chon phuong/xa (tuy chon) --</option>';
-  base
-    .filter((w) => !q || (w.name || '').toLowerCase().includes(q))
-    .forEach((w) => {
-      const opt = document.createElement('option');
-      opt.value = optionValue(w);
-      opt.textContent = w.name || '';
-      adminWard.appendChild(opt);
-    });
 });
 
 /** Chỉ gán text vào ô địa danh khi user chọn từ dropdown; không vẽ. */
@@ -1039,7 +1185,7 @@ document.addEventListener('click', (event) => {
 
 startBtn.addEventListener('click', async () => {
   const keyword = keywordInput.value.trim();
-  const unlimited = limitUnlimitedInput.checked;
+  const unlimited = limitModeSelect?.value === 'unlimited';
   const limit = unlimited ? 0 : Number.parseInt(limitInput.value, 10);
   const centerLat = centerLatInput.value.trim();
   const centerLng = centerLngInput.value.trim();
@@ -1067,7 +1213,7 @@ startBtn.addEventListener('click', async () => {
     body: JSON.stringify({
       keyword,
       limit: unlimited ? 0 : limit,
-      headful: headfulInput.checked,
+      headful: debugMode ? headfulInput.checked : false,
       captchaApiKey: captchaApiKeyInput?.value?.trim() || null,
       gridZoom: gridZoomInput ? Number.parseInt(gridZoomInput.value, 10) : null,
       boundary: useBoundary ? currentBoundary : null,
@@ -1186,4 +1332,5 @@ stream.onerror = () => {
   appendLog('Mat ket noi toi server.');
 };
 
+loadConfig();
 initMap();

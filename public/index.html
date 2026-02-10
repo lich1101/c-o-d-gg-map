@@ -51,9 +51,12 @@
                   <option value="18" selected>18 (o nho, chi tiet)</option>
                 </select>
               </label>
-              <label class="field checkbox">
-                <input id="limitUnlimited" type="checkbox" />
-                <span>Khong gioi han</span>
+              <label class="field">
+                <span>Gioi han</span>
+                <select id="limitMode">
+                  <option value="limited" selected>Co gioi han</option>
+                  <option value="unlimited">Khong gioi han</option>
+                </select>
               </label>
             </div>
 
@@ -68,7 +71,6 @@
               <label class="field" id="adminProvinceWrap">
                 <span>Tinh/Thanh</span>
                 <div class="search-select">
-                  <input id="adminProvinceFilter" type="text" placeholder="Tim tinh/thanh..." />
                   <select id="adminProvince" class="admin-select" disabled>
                     <option value="">Dang tai...</option>
                   </select>
@@ -78,7 +80,6 @@
               <label class="field" id="adminWardWrap">
                 <span>Phuong/Xa</span>
                 <div class="search-select">
-                  <input id="adminWardFilter" type="text" placeholder="Tim phuong/xa..." />
                   <select id="adminWard" class="admin-select" disabled>
                     <option value="">-- Chon tinh truoc --</option>
                   </select>
@@ -112,7 +113,7 @@
                 <button id="applyMapLinkBtn" type="button" class="btn ghost small">Ap dung</button>
               </div>
             </label>
-            <label class="field checkbox field-full">
+            <label class="field checkbox field-full" id="headfulWrap">
               <input id="headful" type="checkbox" checked />
               <span>Mo trinh duyet (CAPTCHA)</span>
             </label>
@@ -181,6 +182,7 @@
                 <th>Lat</th>
                 <th>Lng</th>
                 <th>Map</th>
+                <th class="col-hidden">Map URL</th>
               </tr>
             </thead>
             <tbody id="resultsBody"></tbody>
