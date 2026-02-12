@@ -50,13 +50,13 @@
             <div class="form-section">
               <div class="form-section-title">2. Chon vung</div>
               <div class="form-tabs" role="tablist">
-                <button type="button" class="form-tab" id="tabByPlace" role="tab" aria-selected="false">Tim theo vung</button>
-                <button type="button" class="form-tab active" id="tabByCircle" role="tab" aria-selected="true">Tim theo hinh tron</button>
-                <button type="button" class="form-tab" id="tabByDraw" role="tab" aria-selected="false">Ve vung</button>
+                <button type="button" class="form-tab" id="tabByPlace" role="tab" aria-selected="false" style="display: none;">Tim theo vung</button>
+                <button type="button" class="form-tab" id="tabByCircle" role="tab" aria-selected="false" style="display: none;">Tim theo hinh tron</button>
+                <button type="button" class="form-tab active" id="tabByDraw" role="tab" aria-selected="true">Ve vung</button>
               </div>
               <input type="radio" name="regionMode" value="place" id="regionModePlace" class="sr-only" />
-              <input type="radio" name="regionMode" value="center" id="regionModeCenter" class="sr-only" checked />
-              <input type="radio" name="regionMode" value="draw" id="regionModeDraw" class="sr-only" />
+              <input type="radio" name="regionMode" value="center" id="regionModeCenter" class="sr-only" />
+              <input type="radio" name="regionMode" value="draw" id="regionModeDraw" class="sr-only" checked />
 
               <div id="regionPlaceWrap" class="region-tab-panel region-fields" style="display: none;">
                 <label class="field" id="adminProvinceWrap">
@@ -121,6 +121,7 @@
                 <label class="field">
                   <span>Kich co o (zoom)</span>
                   <select id="gridZoom">
+                    <option value="15">15 (o rat to)</option>
                     <option value="16">16 (o to hon)</option>
                     <option value="17">17</option>
                     <option value="18" selected>18 (o nho, chi tiet)</option>
@@ -132,7 +133,7 @@
             <div class="form-section">
               <div class="form-section-title">4. Tuy chon nhanh</div>
               <label class="field checkbox field-full">
-                <input id="includeOutsidePoints" type="checkbox" />
+                <input id="includeOutsidePoints" type="checkbox" checked />
                 <span>Dua ca diem ngoai vung vao bang</span>
               </label>
             </div>

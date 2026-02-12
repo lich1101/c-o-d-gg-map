@@ -89,6 +89,7 @@ let drawModeActive = false;
 let drawLocked = false;
 let drawSnapshot = null;
 let drawControlAttached = false;
+let lockedBoundary = null;
 let mapHovering = false;
 
 const parseNumber = (value) => {
@@ -659,6 +660,17 @@ const clearBoundaryLayer = () => {
   } catch (_) {}
 };
 
+const clearLockedBoundaryLayer = () => {
+  if (!map || !map.getSource) return;
+  try {
+    if (map.getLayer('region-boundary-locked-fill')) {
+      map.removeLayer('region-boundary-locked-fill');
+      map.removeLayer('region-boundary-locked-line');
+      map.removeSource('region-boundary-locked');
+    }
+  } catch (_) {}
+};
+
 const clearGridLayers = () => {
   if (!map || !map.getSource) return;
   try {
@@ -834,36 +846,103 @@ const setGridLayers = (cells) => {
         }
       });
     }
+    if (drawLocked && lockedBoundary?.coordinates) {
+      setLockedBoundaryLayer(lockedBoundary);
+    }
   };
 
   if (map.isStyleLoaded()) addLayers();
   else map.once('load', addLayers);
 };
 
-const setBoundaryLayer = (boundary) => {
+const setBoundaryLayer = (boundary, { fit = true } = {}) => {
   if (!boundary?.coordinates || !map?.addSource) return;
-  clearBoundaryLayer();
+  if (map.getLayer && map.getLayer('region-boundary-fill')) {
+    clearBoundaryLayer();
+  }
   const geojson = { type: 'Feature', properties: {}, geometry: boundary };
   const addLayer = () => {
     if (map.getSource('region-boundary')) {
       map.getSource('region-boundary').setData(geojson);
     } else {
       map.addSource('region-boundary', { type: 'geojson', data: geojson });
+    }
+    const labelLayer = map.getLayer('grid-cells-label') ? 'grid-cells-label' : undefined;
+    if (!map.getLayer('region-boundary-fill')) {
       map.addLayer({
         id: 'region-boundary-fill',
         type: 'fill',
         source: 'region-boundary',
         paint: { 'fill-color': '#ff6a3d', 'fill-opacity': 0.15 }
-      });
+      }, labelLayer);
+    }
+    if (!map.getLayer('region-boundary-line')) {
       map.addLayer({
         id: 'region-boundary-line',
         type: 'line',
         source: 'region-boundary',
         paint: { 'line-color': '#e85d34', 'line-width': 2.5 }
-      });
+      }, labelLayer);
     }
-    const bbox = turf.bbox(geojson);
-    map.fitBounds([[bbox[0], bbox[1]], [bbox[2], bbox[3]]], { padding: 50, maxZoom: 14 });
+    if (labelLayer) {
+      try {
+        map.moveLayer('region-boundary-fill', labelLayer);
+        map.moveLayer('region-boundary-line', labelLayer);
+      } catch (_) {}
+    }
+    if (fit) {
+      const bbox = turf.bbox(geojson);
+      map.fitBounds([[bbox[0], bbox[1]], [bbox[2], bbox[3]]], { padding: 50, maxZoom: 14 });
+    }
+  };
+  if (map.isStyleLoaded()) addLayer();
+  else map.once('load', addLayer);
+};
+
+const ensureBoundaryLayer = () => {
+  if (drawLocked && lockedBoundary?.coordinates) {
+    setLockedBoundaryLayer(lockedBoundary);
+    return;
+  }
+  const preferDraw = Boolean(regionModeDraw?.checked);
+  const geometry = resolveStoredBoundary({ preferDraw });
+  if (!geometry?.coordinates) return;
+  currentBoundary = geometry;
+  setBoundaryLayer(geometry, { fit: false });
+};
+
+const setLockedBoundaryLayer = (boundary) => {
+  if (!boundary?.coordinates || !map?.addSource) return;
+  const geojson = { type: 'Feature', properties: {}, geometry: boundary };
+  const addLayer = () => {
+    if (map.getSource('region-boundary-locked')) {
+      map.getSource('region-boundary-locked').setData(geojson);
+    } else {
+      map.addSource('region-boundary-locked', { type: 'geojson', data: geojson });
+    }
+    const labelLayer = map.getLayer('grid-cells-label') ? 'grid-cells-label' : undefined;
+    if (!map.getLayer('region-boundary-locked-fill')) {
+      map.addLayer({
+        id: 'region-boundary-locked-fill',
+        type: 'fill',
+        source: 'region-boundary-locked',
+        paint: { 'fill-color': '#ff6a3d', 'fill-opacity': 0.15 }
+      }, labelLayer);
+    }
+    if (!map.getLayer('region-boundary-locked-line')) {
+      map.addLayer({
+        id: 'region-boundary-locked-line',
+        type: 'line',
+        source: 'region-boundary-locked',
+        paint: { 'line-color': '#e85d34', 'line-width': 2.5 }
+      }, labelLayer);
+    }
+    if (labelLayer) {
+      try {
+        map.moveLayer('region-boundary-locked-fill', labelLayer);
+        map.moveLayer('region-boundary-locked-line', labelLayer);
+      } catch (_) {}
+    }
   };
   if (map.isStyleLoaded()) addLayer();
   else map.once('load', addLayer);
@@ -881,8 +960,19 @@ const setDrawCursor = (active) => {
 };
 
 const setDrawLocked = (locked) => {
+  if (!drawControl || !map) {
+    drawLocked = locked;
+    return;
+  }
+  if (locked) {
+    // Luu bien gioi hien tai de hien thi trong luc quet.
+    const geometry = resolveStoredBoundary({ preferDraw: true });
+    if (geometry?.coordinates) {
+      currentBoundary = geometry;
+      lockedBoundary = geometry;
+    }
+  }
   drawLocked = locked;
-  if (!drawControl || !map) return;
   if (locked) {
     drawModeActive = false;
     try {
@@ -896,10 +986,14 @@ const setDrawLocked = (locked) => {
     }
     setDrawControlsVisible(false);
     setDrawCursor(false);
-    if (currentBoundary) {
-      setBoundaryLayer(currentBoundary);
+    if (lockedBoundary?.coordinates) {
+      setLockedBoundaryLayer(lockedBoundary);
+    } else if (currentBoundary) {
+      setBoundaryLayer(currentBoundary, { fit: false });
     }
   } else {
+    lockedBoundary = null;
+    clearLockedBoundaryLayer();
     if (regionModeDraw?.checked) {
       clearBoundaryLayer();
     }
@@ -918,21 +1012,50 @@ const setDrawLocked = (locked) => {
   }
 };
 
-const syncDrawBoundary = () => {
-  if (!drawControl) return;
+const extractBoundaryFromFeatures = (features) => {
+  const feature = features?.find((f) => f?.geometry?.type === 'Polygon' || f?.geometry?.type === 'MultiPolygon');
+  if (feature?.geometry?.coordinates) return feature.geometry;
+  return null;
+};
+
+const readDrawBoundary = () => {
+  if (!drawControl) return null;
   const data = drawControl.getAll();
-  const feature = data?.features?.find((f) => f?.geometry?.type === 'Polygon' || f?.geometry?.type === 'MultiPolygon');
-  if (feature?.geometry?.coordinates) {
-    currentBoundary = feature.geometry;
-    clearBoundaryLayer();
+  return extractBoundaryFromFeatures(data?.features);
+};
+
+const resolveStoredBoundary = ({ preferDraw = false } = {}) => {
+  const drawGeometry = readDrawBoundary();
+  if (preferDraw && drawGeometry?.coordinates) return drawGeometry;
+  if (currentBoundary?.coordinates) return currentBoundary;
+  const snap = extractBoundaryFromFeatures(drawSnapshot?.features);
+  if (snap?.coordinates) return snap;
+  if (!preferDraw && drawGeometry?.coordinates) return drawGeometry;
+  return null;
+};
+
+const applyDrawBoundary = () => {
+  const geometry = resolveStoredBoundary({ preferDraw: true });
+  if (geometry) {
+    currentBoundary = geometry;
+    if (!drawLocked) {
+      clearBoundaryLayer();
+    }
     if (map.getLayer('radius-circle-fill')) {
       map.removeLayer('radius-circle-fill');
       map.removeLayer('radius-circle-line');
     }
   } else {
     currentBoundary = null;
-    clearBoundaryLayer();
+    if (!drawLocked) {
+      clearBoundaryLayer();
+    }
   }
+};
+
+const syncDrawBoundary = () => {
+  if (drawLocked) return;
+  applyDrawBoundary();
 };
 
 const clearDrawSelection = () => {
@@ -967,6 +1090,10 @@ const addPlaceMarker = (data) => {
   }
 
   if (lat === null || lng === null) return;
+
+  if (drawLocked && lockedBoundary?.coordinates && !map.getLayer('region-boundary-locked-line')) {
+    setLockedBoundaryLayer(lockedBoundary);
+  }
 
   const inside = data && data.inside === false ? false : true;
   placeFeatures.push({
@@ -1229,7 +1356,6 @@ const updateRegionModeVisibility = () => {
   setDrawControlsVisible(Boolean(byDraw) && !drawLocked);
   setDrawCursor(Boolean(byDraw) && !drawLocked);
   if (byDraw) {
-    clearBoundaryLayer();
     if (map && map.getLayer && map.getLayer('radius-circle-fill')) {
       map.removeLayer('radius-circle-fill');
       map.removeLayer('radius-circle-line');
@@ -1502,6 +1628,10 @@ startBtn.addEventListener('click', async () => {
   const centerLng = centerLngInput.value.trim();
   const radiusKm = radiusInput.value.trim();
 
+  if (regionModeDraw?.checked) {
+    ensureBoundaryLayer();
+  }
+
   if (!keyword) {
     appendLog('Vui long nhap tu khoa.');
     return;
@@ -1644,6 +1774,9 @@ stream.addEventListener('grid', (event) => {
   const data = JSON.parse(event.data || '{}');
   const cells = Array.isArray(data.cells) ? data.cells : [];
   setGridLayers(cells);
+  if (currentBoundary) {
+    ensureBoundaryLayer();
+  }
   if (cells.length) {
     const zoom = Number.isFinite(data.zoom) ? data.zoom : (gridZoomInput ? Number.parseInt(gridZoomInput.value, 10) : 18);
     appendLog(`Luoi o quet: ${cells.length} o (zoom ${zoom}).`);

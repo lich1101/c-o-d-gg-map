@@ -302,13 +302,13 @@ function boundaryToCenterAndRadius(boundary) {
   return { centerLat, centerLng, radiusKm: Math.max(1, radiusKm) };
 }
 
-const buildSearchUrl = (keyword, centerLat, centerLng, radiusKm, boundary) => {
+const buildSearchUrl = (keyword, centerLat, centerLng, radiusKm, boundary, forcedZoom) => {
   if (boundary) {
     const cr = boundaryToCenterAndRadius(boundary);
-    if (cr) return buildSearchUrl(keyword, cr.centerLat, cr.centerLng, cr.radiusKm, null);
+    if (cr) return buildSearchUrl(keyword, cr.centerLat, cr.centerLng, cr.radiusKm, null, forcedZoom);
   }
   if (Number.isFinite(centerLat) && Number.isFinite(centerLng)) {
-    const zoom = radiusToZoom(radiusKm);
+    const zoom = Number.isFinite(forcedZoom) ? forcedZoom : radiusToZoom(radiusKm);
     return `https://www.google.com/maps/search/${encodeURIComponent(keyword)}/@${centerLat},${centerLng},${zoom}z`;
   }
   return `https://www.google.com/maps/search/${encodeURIComponent(keyword)}`;
@@ -391,37 +391,77 @@ const extractPlaceInfoFromDOM = async (page) => {
   ]);
 
   const reviewCount = await page.evaluate(() => {
-    let out = '';
+    const normalizeCount = (value) => {
+      if (!value) return '';
+      const raw = String(value).trim();
+      const lower = raw.toLowerCase();
+      const compact = lower.match(/(\d+(?:[\.,]\d+)?)(?:\s*)(k|nghìn|nghin|ngh)/i);
+      if (compact) {
+        const num = parseFloat(compact[1].replace(',', '.'));
+        if (!Number.isNaN(num)) return String(Math.round(num * 1000));
+      }
+      return raw.replace(/[^\d]/g, '');
+    };
+
+    const extractFromText = (text) => {
+      if (!text) return '';
+      const t = String(text).replace(/\s+/g, ' ').trim();
+      const inParen = t.match(/\(([\d\.,kK]+)\)/);
+      if (inParen) return normalizeCount(inParen[1]);
+      const basedOn = t.match(/(?:dựa trên|based on)\s*([\d\.,kK]+)/i);
+      if (basedOn) return normalizeCount(basedOn[1]);
+      const withWord = t.match(/([\d\.,kK]+)\s*(?:đánh giá|reviews?|bài đánh giá|lượt đánh giá)/i);
+      if (withWord) return normalizeCount(withWord[1]);
+      return '';
+    };
+
     // 1) Nut bieu do review (mot so layout cu)
-    const btn = document.querySelector('button[jsaction*="pane.reviewChart"]');
-    if (btn) {
-      const m = (btn.textContent || '').replace(/\s+/g, ' ').match(/(\d+[\d\.\,]*)/);
-      if (m) return m[1];
+    const chartBtn = document.querySelector('button[jsaction*="pane.reviewChart"]');
+    if (chartBtn) {
+      const fromChart = extractFromText(chartBtn.textContent || chartBtn.getAttribute('aria-label') || '');
+      if (fromChart) return fromChart;
     }
 
-    // 2) Khoi rating chinh: tim so trong dau ngoac, vi du "(59)"
-    const ratingBlock = document.querySelector('div.F7nice, [class*="fontBodyMedium"]');
-    const blockText = ratingBlock?.textContent || '';
-    const inParen = blockText.match(/\((\d+[\d\,\.]*)\)/);
-    if (inParen) return inParen[1].replace(/,/g, '');
+    // 2) Khoi rating chinh (layout cu / moi)
+    const ratingBlock = document.querySelector('div.F7nice, [class*="fontBodyMedium"], [class*="fontBodySmall"]');
+    const fromBlock = extractFromText(ratingBlock?.textContent || '');
+    if (fromBlock) return fromBlock;
 
     // 3) Span role="img" aria-label="59 reviews" (layout moi)
-    const spanImg = document.querySelector('span[role="img"][aria-label*="review"]');
+    const spanImg = document.querySelector('span[role="img"][aria-label*="review"], span[role="img"][aria-label*="đánh giá"]');
     if (spanImg) {
-      const aria = spanImg.getAttribute('aria-label') || '';
-      const m = aria.match(/(\d+[\d\,\.]*)\s+reviews?/i);
-      if (m) return m[1].replace(/,/g, '');
+      const fromImg = extractFromText(spanImg.getAttribute('aria-label') || spanImg.textContent || '');
+      if (fromImg) return fromImg;
     }
 
     // 4) Phuong an du phong: bat so tu aria-label tong quat
-    const ariaEl = document.querySelector('[aria-label*="đánh giá"], [aria-label*="review"]');
-    const aria = ariaEl?.getAttribute('aria-label') || '';
-    const fromAria =
-      aria.match(/(?:dựa trên|based on)\s*(\d+)/i) ||
-      aria.match(/(\d+)\s*(?:đánh giá|reviews?)/i);
-    if (fromAria) return fromAria[1];
+    const ariaEls = Array.from(
+      document.querySelectorAll('[aria-label*="đánh giá"], [aria-label*="review"], [aria-label*="reviews"]')
+    );
+    for (const el of ariaEls) {
+      const fromAria = extractFromText(el?.getAttribute('aria-label') || '');
+      if (fromAria) return fromAria;
+    }
 
-    return out;
+    // 5) Nut/label review trong panel (layout moi)
+    const reviewBtn = document.querySelector(
+      'button[jsaction*="pane.review"], button[jsaction*="pane.rating"], button[jsaction*="pane.rating.moreReviews"]'
+    );
+    if (reviewBtn) {
+      const fromBtn = extractFromText(reviewBtn.textContent || reviewBtn.getAttribute('aria-label') || '');
+      if (fromBtn) return fromBtn;
+    }
+
+    // 6) Tim trong cac element gan rating
+    const nearRating = Array.from(
+      document.querySelectorAll('div.F7nice span, div.F7nice button, div[role="button"], button[aria-label*="review"], button[aria-label*="đánh giá"]')
+    );
+    for (const el of nearRating) {
+      const fromEl = extractFromText(el.textContent || el.getAttribute('aria-label') || '');
+      if (fromEl) return fromEl;
+    }
+
+    return '';
   });
 
   const info = await page.evaluate(() => {
@@ -653,14 +693,26 @@ const collectAndExtractStreaming = async (page, job, searchUrl, onProgress, isCa
   });
 
   // Giai doan 1: CHI cuon feed cho den khi Google Maps thong bao "You've reached the end of the list".
+  let lastCount = 0;
+  let lastIncreaseAt = Date.now();
+  const FEED_IDLE_LIMIT_MS = 5000;
   for (;;) {
     if (isCancelled() || job.cancelled || job.results.length >= job.limit) break;
     const links = await getLinksFromFeed(page);
     const count = links.length;
+    const now = Date.now();
+    if (count > lastCount) {
+      lastCount = count;
+      lastIncreaseAt = now;
+    }
     const atEnd = await hasReachedEndOfList(page);
     broadcast('log', { message: `Dang cuon danh sach... hien co ${count} dia diem trong feed.` });
     if (atEnd) {
       broadcast('log', { message: 'Google Maps thong bao da het danh sach trong feed ("You\'ve reached the end of the list").' });
+      break;
+    }
+    if (now - lastIncreaseAt >= FEED_IDLE_LIMIT_MS) {
+      broadcast('log', { message: `Khong co dia diem moi trong ${Math.round(FEED_IDLE_LIMIT_MS / 1000)}s, dung cuon feed va lay bang danh sach hien co.` });
       break;
     }
     await scrollFeed(page, 300, true);
@@ -957,7 +1009,7 @@ const runJob = async (job) => {
       while (!job.cancelled && job.results.length < job.limit && nextCellIndex < totalCells) {
         const cellIndex = nextCellIndex++;
         const cell = cells[cellIndex];
-        const searchUrl = buildSearchUrl(job.keyword, cell.centerLat, cell.centerLng, cell.radiusKm, null);
+        const searchUrl = buildSearchUrl(job.keyword, cell.centerLat, cell.centerLng, cell.radiusKm, null, job.gridZoom);
 
         let page;
         try {
@@ -1151,7 +1203,7 @@ app.post('/api/start', async (req, res) => {
   // So tab song song: luon dung 1 tab de giam nguy co bi chan va de du doan hanh vi cuon/click.
   const parallelTabs = 1;
   const gridZoomRaw = Number.parseInt(req.body?.gridZoom, 10);
-  const gridZoom = [16, 17, 18].includes(gridZoomRaw) ? gridZoomRaw : 18;
+  const gridZoom = [15, 16, 17, 18].includes(gridZoomRaw) ? gridZoomRaw : 18;
   const boundary = req.body?.boundary && (req.body.boundary.type === 'Polygon' || req.body.boundary.type === 'MultiPolygon') && req.body.boundary.coordinates
     ? req.body.boundary
     : null;
