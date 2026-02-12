@@ -49,7 +49,6 @@ const resultsBody = $('resultsBody');
 
 let currentState = 'idle';
 let debugMode = true;
-let displayCount = 0;
 let tableRows = [];
 
 const applyDebugMode = (enabled) => {
@@ -290,21 +289,11 @@ const appendLog = (message) => {
 
 const clearTable = () => {
   resultsBody.innerHTML = '';
-  displayCount = 0;
   tableRows = [];
 };
 
 const addRow = (index, data) => {
-  const parsedIndex = Number.isFinite(index) ? index : Number.isFinite(Number(index)) ? Number(index) : null;
-  let displayIndex = parsedIndex;
-  if (displayIndex == null) {
-    displayCount += 1;
-    displayIndex = displayCount;
-  } else {
-    displayCount = Math.max(displayCount, displayIndex);
-  }
   const rowData = {
-    '#': displayIndex,
     'Ten': data.name || '',
     'Danh muc': data.category || '',
     'Danh gia': data.rating || '',
@@ -330,7 +319,6 @@ const addRow = (index, data) => {
 
   const row = document.createElement('tr');
   row.innerHTML = `
-    <td>${displayIndex}</td>
     <td><span class="truncate" title="${name}">${name}</span></td>
     <td><span class="truncate" title="${category}">${category}</span></td>
     <td>${rating}</td>
