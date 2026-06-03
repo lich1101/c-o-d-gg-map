@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Get URL - GG Map Scraper</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <div class="background">
+      <div class="orb orb-1"></div>
+      <div class="orb orb-2"></div>
+      <div class="grid"></div>
+    </div>
+
+    <div class="shell">
+      <aside class="sidebar">
+        <div class="sidebar-brand">
+          <span class="brand-mark">GG</span>
+          <div class="brand-text">
+            <span class="brand-title">GG Map Lab</span>
+            <span class="brand-sub">Data Workspace</span>
+          </div>
+          <button id="sidebarToggle" class="sidebar-toggle" type="button" aria-label="Thu gọn thanh bên">
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path d="M8.59 16.59 13.17 12 8.59 7.41 10 6l6 6-6 6-1.41-1.41Z"></path>
+            </svg>
+          </button>
+        </div>
+        <nav class="sidebar-nav">
+          <a class="nav-link" href="/" title="Tìm tọa độ Google">
+            <span class="nav-icon">
+              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path d="M12 2a7 7 0 0 0-7 7c0 5.25 7 13 7 13s7-7.75 7-13a7 7 0 0 0-7-7Zm0 9.5A2.5 2.5 0 1 1 12 6a2.5 2.5 0 0 1 0 5.5Z"></path>
+              </svg>
+            </span>
+            <span class="nav-text">Tìm tọa độ Google</span>
+          </a>
+          <a class="nav-link" href="/rank" title="Tìm thứ hạng từ khóa">
+            <span class="nav-icon">
+              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path d="M3 3h2v18H3V3Zm16 8h2v10h-2V11Zm-8-6h2v16h-2V5Zm-4 8h2v8H7v-8Zm12-4h2v12h-2V9Z"></path>
+              </svg>
+            </span>
+            <span class="nav-text">Tìm thứ hạng từ khóa</span>
+          </a>
+          <a class="nav-link active" href="/get-url" title="Get URL">
+            <span class="nav-icon">
+              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path d="M3.9 12a5 5 0 0 1 5-5h3v2h-3a3 3 0 1 0 0 6h3v2h-3a5 5 0 0 1-5-5Zm6.1 1h4v-2h-4v2Zm6-6h-3V5h3a5 5 0 1 1 0 10h-3v-2h3a3 3 0 0 0 0-6Z"></path>
+              </svg>
+            </span>
+            <span class="nav-text">Get URL</span>
+          </a>
+        </nav>
+        <div class="sidebar-footer">
+          <button id="logoutBtn" class="btn ghost small">Đăng xuất</button>
+        </div>
+      </aside>
+
+      <main class="app">
+        <header class="hero">
+          <div>
+            <p class="eyebrow">Utility</p>
+            <h1>Get URL</h1>
+            <p class="subtitle">Tạo nhanh URL tìm kiếm từ danh sách từ khóa.</p>
+          </div>
+        </header>
+
+        <section class="grid-two geturl-grid">
+          <section class="panel form-panel geturl-panel">
+            <div class="panel-title">Thông tin quét</div>
+            <div class="form-grid">
+              <label class="field field-full">
+                <span>Từ khóa (mỗi dòng 1 tu)</span>
+                <textarea id="geturlKeywords" rows="8" placeholder="tu khoa 1\ntu khoa 2\n..."></textarea>
+              </label>
+
+              <label class="field field-full">
+                <span>Loại trừ URL (mỗi dòng 1 url / domain)</span>
+                <textarea id="geturlExclude" rows="5" placeholder="example.com\nhttps://example.com/path"></textarea>
+              </label>
+
+              <div class="field-row">
+                <label class="field">
+                  <span>Top URL</span>
+                  <input id="geturlTop" type="number" min="1" step="1" value="50" />
+                </label>
+                <label class="field">
+                  <span>Số trang (tự động)</span>
+                  <input id="geturlPages" type="number" readonly />
+                </label>
+              </div>
+
+              <div class="actions">
+                <div class="actions-group">
+                  <button id="geturlStartBtn" class="btn primary">Bắt đầu</button>
+                  <button id="geturlStopBtn" class="btn ghost" disabled>Dừng lại</button>
+                  <button id="geturlClearBtn" class="btn ghost">Làm mới</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel form-panel geturl-panel">
+            <div class="panel-title">Tiến trình</div>
+            <div class="status-row">
+              <div>
+                <div class="status-label">Trạng thái</div>
+                <div id="geturlStatus" class="status-value">Idle</div>
+              </div>
+              <div class="status-progress">
+                <div class="progress">
+                  <div id="geturlProgress" class="progress-bar"></div>
+                </div>
+                <div class="status-meta"><span id="geturlCount">0</span>/<span id="geturlTotal">0</span></div>
+              </div>
+            </div>
+            <div class="log">
+              <div class="panel-title">Nhật ký</div>
+              <div id="geturlLog" class="log-stream"></div>
+            </div>
+          </section>
+        </section>
+
+        <section class="panel results-panel">
+          <div class="panel-title">Bảng kết quả</div>
+          <div class="table-toolbar">
+            <div class="table-filter">
+              <label for="geturlFilter">Lọc theo từ khóa</label>
+              <div class="filter-row">
+                <select id="geturlFilter"></select>
+                <span id="geturlResultCount" class="result-count">0 kết quả</span>
+              </div>
+            </div>
+            <div class="table-actions">
+              <button id="geturlExport" class="btn ghost small">Export Excel</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="geturl-table">
+              <thead>
+                <tr>
+                  <th>URL</th>
+                  <th>Ký tự</th>
+                  <th>Anchor text</th>
+                </tr>
+              </thead>
+              <tbody id="geturlResults"></tbody>
+            </table>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script src="/static/sidebar.js" defer></script>
+    <script src="/static/get-url.js" defer></script>
+  </body>
+</html>

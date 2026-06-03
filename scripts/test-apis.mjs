@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Test API trước khi áp dụng: login, provinces (chỉ VN), wards, place-boundary (OSM + cắt đất liền).
+ * Test API trước khi áp dụng: login, provinces (GADM), wards theo provinceName, place-boundary.
  *
  * Quy trình: 1) Chạy server (npm start). 2) Chạy test: npm run test:api. 3) Nếu pass mới áp dụng thay đổi.
  *
@@ -93,26 +93,26 @@ async function main() {
     if (nonVN) console.log('    Tìm thấy:', nonVN.name);
   }
 
-  // --- Wards theo tỉnh (provinceCode=1 = Hà Nội) ---
-  console.log('\n3. GET /api/vietnam-admin/wards?provinceCode=1');
-  const wardRes = await fetch(`${BASE}/api/vietnam-admin/wards?provinceCode=1`, { headers });
+  // --- Wards theo tỉnh (API hiện tại dùng provinceName) ---
+  const testProvinceName = (Array.isArray(provinces) && provinces[0]?.name) || 'Ha Noi';
+  console.log(`\n3. GET /api/vietnam-admin/wards?provinceName=${encodeURIComponent(testProvinceName)}`);
+  const wardRes = await fetch(
+    `${BASE}/api/vietnam-admin/wards?provinceName=${encodeURIComponent(testProvinceName)}`,
+    { headers }
+  );
   if (!ok(wardRes.ok, 'wards 200')) {
     console.log('    ', await wardRes.text());
   } else {
     const wards = await wardRes.json();
-    ok(Array.isArray(wards) && wards.length > 100, 'wards Hà Nội > 100 phường/xã');
+    ok(Array.isArray(wards), 'wards là mảng');
+    ok(Array.isArray(wards) && wards.length > 0, `wards ${testProvinceName} > 0`);
   }
 
-  // --- Place-boundary: OSM cho một tỉnh, phải 200 và có polygon ---
+  // --- Place-boundary: dùng q theo tỉnh trong dữ liệu, phải 200 và có polygon ---
+  const boundaryQuery = 'Ha Noi';
   console.log('\n4. GET /api/place-boundary (OSM)');
-  let testOsmId = null;
-  if (Array.isArray(provinces) && provinces.length) {
-    const ninhBinh = provinces.find((p) => (p.name || '').includes('Ninh Bình'));
-    testOsmId = (ninhBinh || provinces[0]).osm_id || (ninhBinh || provinces[0]).code;
-  }
-  if (!testOsmId) testOsmId = 1582142;
   const boundaryRes = await fetch(
-    `${BASE}/api/place-boundary?osmtype=R&osmid=${testOsmId}&prefer=osm`,
+    `${BASE}/api/place-boundary?q=${encodeURIComponent(boundaryQuery)}&prefer=osm`,
     { headers }
   );
   if (!ok(boundaryRes.ok, 'place-boundary 200')) {

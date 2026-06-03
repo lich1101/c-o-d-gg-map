@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Dang nhap - GG Map Scraper</title>
+    <title>Đăng nhập - GG Map Scraper</title>
     <link rel="stylesheet" href="/static/styles.css" />
   </head>
   <body>
@@ -15,22 +15,22 @@
 
     <main class="app">
       <section class="panel login-panel">
-        <div class="panel-title">Dang nhap</div>
-        <p class="subtitle">Nhap tai khoan va mat khau de su dung he thong.</p>
+        <div class="panel-title">Đăng nhập</div>
+        <p class="subtitle">Nhập tài khoản và mật khẩu để sử dụng hệ thống.</p>
 
         <div class="form-grid">
           <label class="field">
-            <span>Tai khoan</span>
+            <span>Tài khoản</span>
             <input id="username" type="text" placeholder="admin" />
           </label>
           <label class="field">
-            <span>Mat khau</span>
+            <span>Mật khẩu</span>
             <input id="password" type="password" placeholder="••••••" />
           </label>
         </div>
 
         <div class="actions">
-          <button id="loginBtn" class="btn primary">Dang nhap</button>
+          <button id="loginBtn" class="btn primary">Đăng nhập</button>
         </div>
 
         <div id="loginError" class="login-error"></div>
@@ -60,7 +60,7 @@
         }
 
         const data = await res.json().catch(() => ({}));
-        loginError.textContent = data.error || 'Dang nhap that bai.';
+        loginError.textContent = data.error || 'Đăng nhập that bai.';
       });
     </script>
   </body>

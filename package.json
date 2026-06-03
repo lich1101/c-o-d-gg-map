@@ -1,29 +1,42 @@
 {
-  "name": "gg-map-scraper",
-  "version": "1.0.0",
-  "description": "Google Maps data scraper (keyword + limit, export Excel)",
+  "name": "gg-map-saas",
+  "version": "2.0.0",
+  "private": true,
+  "description": "He thong SaaS quan ly crawler Google Maps, thu hang tu khoa va get URL",
   "type": "module",
-  "main": "src/index.js",
   "scripts": {
-    "start": "node src/index.js",
-    "test:api": "node scripts/test-apis.mjs"
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "legacy:start": "node src/index.js",
+    "prisma:generate": "prisma generate",
+    "prisma:push": "prisma db push",
+    "seed:admin": "node scripts/seed-admin.mjs",
+    "test:api": "node scripts/test-apis.mjs",
+    "test:map-crawl": "node scripts/test-map-crawl.mjs"
   },
-  "keywords": [
-    "scraping",
-    "puppeteer",
-    "google-maps",
-    "excel"
-  ],
   "dependencies": {
+    "@mapbox/mapbox-gl-draw": "^1.5.1",
+    "@prisma/client": "^5.16.1",
+    "@supabase/supabase-js": "^2.49.1",
     "@turf/helpers": "^7.3.4",
     "@turf/intersect": "^7.3.4",
     "@turf/union": "^7.3.4",
     "dotenv": "^16.4.5",
-    "express": "^4.19.2",
+    "maplibre-gl": "^5.24.0",
+    "mysql2": "^3.11.0",
+    "next": "^15.0.4",
     "puppeteer": "^24.10.0",
     "puppeteer-extra": "^3.3.6",
     "puppeteer-extra-plugin-stealth": "^2.11.2",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "server-only": "^0.0.1",
     "topojson-client": "^3.1.0",
-    "xlsx": "^0.18.5"
+    "xlsx": "^0.18.5",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "prisma": "^5.16.1"
   }
 }

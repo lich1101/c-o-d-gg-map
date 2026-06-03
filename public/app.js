@@ -30,6 +30,11 @@ const includeOutsidePointsInput = $('includeOutsidePoints');
 const parallelTabsInput = $('parallelTabs');
 const headfulInput = $('headful');
 const captchaApiKeyInput = $('captchaApiKey');
+const mapSelectorsInput = $('mapSelectorsInput');
+const selectorConfigPath = $('selectorConfigPath');
+const reloadSelectorsBtn = $('reloadSelectorsBtn');
+const resetSelectorsBtn = $('resetSelectorsBtn');
+const saveSelectorsBtn = $('saveSelectorsBtn');
 const startBtn = $('startBtn');
 const stopBtn = $('stopBtn');
 const logoutBtn = $('logoutBtn');
@@ -50,6 +55,7 @@ const resultsBody = $('resultsBody');
 let currentState = 'idle';
 let debugMode = true;
 let tableRows = [];
+let defaultMapSelectorsConfig = null;
 
 const applyDebugMode = (enabled) => {
   debugMode = enabled;
@@ -66,8 +72,26 @@ const loadConfig = async () => {
     if (res.status === 401) { window.location.href = '/login'; return; }
     const data = await res.json().catch(() => ({}));
     applyDebugMode(data.debugMode !== false);
+    if (selectorConfigPath && data.mapSelectorsConfigPath) selectorConfigPath.textContent = data.mapSelectorsConfigPath;
   } catch (_) {
     // Neu khong lay duoc config, giu nguyen che do mac dinh.
+  }
+};
+
+const loadMapSelectorsConfig = async () => {
+  if (!mapSelectorsInput) return;
+  try {
+    const res = await fetch('/api/map-selectors');
+    if (res.status === 401) {
+      window.location.href = '/login';
+      return;
+    }
+    const data = await res.json().catch(() => ({}));
+    defaultMapSelectorsConfig = data.defaults || null;
+    if (selectorConfigPath && data.configPath) selectorConfigPath.textContent = data.configPath;
+    mapSelectorsInput.value = JSON.stringify(data.selectors || {}, null, 2);
+  } catch (_) {
+    mapSelectorsInput.value = '{\n  "error": "Không tải được cấu hình selector"\n}';
   }
 };
 
@@ -1721,6 +1745,61 @@ const exportTable = async (format) => {
   }, 0);
 };
 
+reloadSelectorsBtn?.addEventListener('click', async () => {
+  await loadMapSelectorsConfig();
+  appendLog('Đã tải lại cấu hình selector hiện tại.');
+});
+
+resetSelectorsBtn?.addEventListener('click', async () => {
+  if (!mapSelectorsInput) return;
+  if (defaultMapSelectorsConfig) {
+    mapSelectorsInput.value = JSON.stringify(defaultMapSelectorsConfig, null, 2);
+  } else {
+    const res = await fetch('/api/map-selectors/reset', { method: 'POST' });
+    if (res.status === 401) {
+      window.location.href = '/login';
+      return;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      appendLog(data.error || 'Không thể khôi phục selector mặc định.');
+      return;
+    }
+    defaultMapSelectorsConfig = data.selectors || null;
+    mapSelectorsInput.value = JSON.stringify(data.selectors || {}, null, 2);
+  }
+  appendLog('Đã nạp selector mặc định vào ô cấu hình. Nhấn "Lưu cấu hình" để áp dụng.');
+});
+
+saveSelectorsBtn?.addEventListener('click', async () => {
+  if (!mapSelectorsInput) return;
+  let payload;
+  try {
+    payload = JSON.parse(mapSelectorsInput.value || '{}');
+  } catch (err) {
+    appendLog(`JSON selector không hợp lệ: ${err.message}`);
+    return;
+  }
+
+  const res = await fetch('/api/map-selectors', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ selectors: payload })
+  });
+  if (res.status === 401) {
+    window.location.href = '/login';
+    return;
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    appendLog(data.error || 'Không thể lưu cấu hình selector.');
+    return;
+  }
+  mapSelectorsInput.value = JSON.stringify(data.selectors || {}, null, 2);
+  if (selectorConfigPath && data.configPath) selectorConfigPath.textContent = data.configPath;
+  appendLog('Đã lưu cấu hình selector Google Maps.');
+});
+
 const stream = new EventSource('/api/stream');
 
 stream.addEventListener('status', (event) => {
@@ -1805,4 +1884,5 @@ stream.onerror = () => {
 };
 
 loadConfig();
+loadMapSelectorsConfig();
 initMap();

@@ -1,0 +1,135 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  ADMIN
+  TEST
+  USER
+}
+
+enum JobState {
+  IDLE
+  RUNNING
+  CAPTCHA
+  DONE
+  CANCELLED
+  ERROR
+}
+
+model User {
+  id            String         @id @default(cuid())
+  username      String         @unique
+  displayName   String
+  passwordHash  String
+  role          UserRole       @default(USER)
+  isActive      Boolean        @default(true)
+  featureAccess Json?
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+  sessions      AppSession[]
+  jobs          CrawlJob[]
+  getUrlResults GetUrlResult[]
+  mapPlaceResults MapPlaceResult[]
+}
+
+model AppSession {
+  id        String   @id @default(cuid())
+  token     String   @unique
+  userId    String
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt])
+}
+
+model CrawlJob {
+  id         String   @id @default(cuid())
+  userId     String
+  featureKey String
+  state      JobState @default(IDLE)
+  payload    Json?
+  snapshot   Json?
+  error      String?  @db.Text
+  startedAt  DateTime?
+  finishedAt DateTime?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, state])
+  @@index([featureKey, state])
+  @@index([userId, featureKey, createdAt])
+  @@index([userId, state, createdAt])
+}
+
+model RankDomain {
+  id        String        @id @default(cuid())
+  name      String
+  domain    String        @unique
+  createdAt DateTime      @default(now())
+  updatedAt DateTime      @updatedAt
+  keywords  RankKeyword[]
+}
+
+model RankKeyword {
+  id            String    @id @default(cuid())
+  domainId      String
+  keyword       String
+  rank          Int?
+  anchorText    String?   @db.Text
+  url           String?   @db.Text
+  status        String    @default("queued")
+  lastCheckedAt DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  domain        RankDomain @relation(fields: [domainId], references: [id], onDelete: Cascade)
+
+  @@index([domainId, createdAt])
+}
+
+model GetUrlResult {
+  id         String   @id @default(cuid())
+  userId     String
+  keyword    String
+  url        String   @db.Text
+  anchorText String   @db.Text
+  charCount  Int
+  createdAt  DateTime @default(now())
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, keyword, createdAt])
+}
+
+model MapPlaceResult {
+  id           String   @id @default(cuid())
+  userId       String
+  keyword      String
+  name         String
+  imageUrl     String?  @db.Text
+  category     String?
+  rating       String?
+  reviewCount  String?
+  address      String?  @db.Text
+  phone        String?
+  website      String?  @db.Text
+  plusCode     String?
+  openingHours String?  @db.Text
+  lat          Float?
+  lng          Float?
+  mapUrl       String   @db.Text
+  placeId      String?
+  insideRegion Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([userId, keyword, createdAt])
+}

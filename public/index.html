@@ -23,36 +23,78 @@
       <div class="grid"></div>
     </div>
 
-    <main class="app">
-      <header class="hero">
-        <div>
-          <p class="eyebrow">Google Maps Data Lab</p>
-          <h1>GG Map Scraper</h1>
-          <p class="subtitle">Nhap tu khoa dia diem. Xuat Excel/CSV nhanh chong.</p>
+    <div class="shell">
+      <aside class="sidebar">
+        <div class="sidebar-brand">
+          <span class="brand-mark">GG</span>
+          <div class="brand-text">
+            <span class="brand-title">GG Map Lab</span>
+            <span class="brand-sub">Data Workspace</span>
+          </div>
+          <button id="sidebarToggle" class="sidebar-toggle" type="button" aria-label="Thu gọn thanh bên">
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path d="M8.59 16.59 13.17 12 8.59 7.41 10 6l6 6-6 6-1.41-1.41Z"></path>
+            </svg>
+          </button>
         </div>
-        <div class="hero-actions">
-          <button id="logoutBtn" class="btn ghost small">Dang xuat</button>
+        <nav class="sidebar-nav">
+          <a class="nav-link active" href="/" title="Tìm tọa độ Google">
+            <span class="nav-icon">
+              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path d="M12 2a7 7 0 0 0-7 7c0 5.25 7 13 7 13s7-7.75 7-13a7 7 0 0 0-7-7Zm0 9.5A2.5 2.5 0 1 1 12 6a2.5 2.5 0 0 1 0 5.5Z"></path>
+              </svg>
+            </span>
+            <span class="nav-text">Tìm tọa độ Google</span>
+          </a>
+          <a class="nav-link" href="/rank" title="Tìm thứ hạng từ khóa">
+            <span class="nav-icon">
+              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path d="M3 3h2v18H3V3Zm16 8h2v10h-2V11Zm-8-6h2v16h-2V5Zm-4 8h2v8H7v-8Zm12-4h2v12h-2V9Z"></path>
+              </svg>
+            </span>
+            <span class="nav-text">Tìm thứ hạng từ khóa</span>
+          </a>
+          <a class="nav-link" href="/get-url" title="Get URL">
+            <span class="nav-icon">
+              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path d="M3.9 12a5 5 0 0 1 5-5h3v2h-3a3 3 0 1 0 0 6h3v2h-3a5 5 0 0 1-5-5Zm6.1 1h4v-2h-4v2Zm6-6h-3V5h3a5 5 0 1 1 0 10h-3v-2h3a3 3 0 0 0 0-6Z"></path>
+              </svg>
+            </span>
+            <span class="nav-text">Get URL</span>
+          </a>
+        </nav>
+        <div class="sidebar-footer">
+          <button id="logoutBtn" class="btn ghost small">Đăng xuất</button>
         </div>
-      </header>
+      </aside>
+
+      <main class="app">
+        <header class="hero">
+          <div>
+            <p class="eyebrow">Google Maps Data Lab</p>
+            <h1>GG Map Scraper</h1>
+            <p class="subtitle">Nhập từ khóa địa điểm. Xuất Excel/CSV nhanh chóng.</p>
+          </div>
+        </header>
 
       <section class="grid-two">
         <section class="panel form-panel">
-          <div class="panel-title">Thong tin tim kiem</div>
+          <div class="panel-title">Thông tin tìm kiếm</div>
           <div class="form-grid">
             <div class="form-section">
-              <div class="form-section-title">1. Tu khoa</div>
+              <div class="form-section-title">1. Từ khóa</div>
               <label class="field field-full">
-                <span>Tu khoa</span>
-                <input id="keyword" type="text" placeholder="VD: quan cafe, nha hang" />
+                <span>Từ khóa</span>
+                <input id="keyword" type="text" placeholder="VD: quán cafe, nhà hàng" />
               </label>
             </div>
 
             <div class="form-section">
-              <div class="form-section-title">2. Chon vung</div>
+              <div class="form-section-title">2. Chọn vùng</div>
               <div class="form-tabs" role="tablist">
-                <button type="button" class="form-tab" id="tabByPlace" role="tab" aria-selected="false" style="display: none;">Tim theo vung</button>
-                <button type="button" class="form-tab" id="tabByCircle" role="tab" aria-selected="false" style="display: none;">Tim theo hinh tron</button>
-                <button type="button" class="form-tab active" id="tabByDraw" role="tab" aria-selected="true">Ve vung</button>
+                <button type="button" class="form-tab" id="tabByPlace" role="tab" aria-selected="false" style="display: none;">Tìm theo vùng</button>
+                <button type="button" class="form-tab" id="tabByCircle" role="tab" aria-selected="false" style="display: none;">Tìm theo hình tròn</button>
+                <button type="button" class="form-tab active" id="tabByDraw" role="tab" aria-selected="true">Vẽ vùng</button>
               </div>
               <input type="radio" name="regionMode" value="place" id="regionModePlace" class="sr-only" />
               <input type="radio" name="regionMode" value="center" id="regionModeCenter" class="sr-only" />
@@ -60,110 +102,130 @@
 
               <div id="regionPlaceWrap" class="region-tab-panel region-fields" style="display: none;">
                 <label class="field" id="adminProvinceWrap">
-                  <span>Tinh/Thanh</span>
+                  <span>Tỉnh/Thành</span>
                   <div class="search-select">
                     <select id="adminProvince" class="admin-select" disabled>
-                      <option value="">Dang tai...</option>
+                      <option value="">Đang tải...</option>
                     </select>
                     <span class="select-loading" aria-hidden="true"></span>
                   </div>
                 </label>
                 <label class="field" id="adminWardWrap">
-                  <span>Phuong/Xa</span>
+                  <span>Phường/Xã</span>
                   <div class="search-select">
                     <select id="adminWard" class="admin-select" disabled>
-                      <option value="">-- Chon tinh truoc --</option>
+                      <option value="">-- Chọn tỉnh trước --</option>
                     </select>
                     <span class="select-loading" aria-hidden="true"></span>
                   </div>
                 </label>
                 <div class="field field-full place-apply-row">
                   <div class="search-box place-input-wrap">
-                    <input id="placeNameInput" type="text" placeholder="Hoac go dia danh..." />
+                    <input id="placeNameInput" type="text" placeholder="Hoặc gõ địa danh..." />
                     <div id="placeSearchResults" class="search-results" style="max-height: 180px;"></div>
                   </div>
-                  <button id="applyPlaceBtn" type="button" class="btn primary small">Lay vung</button>
+                  <button id="applyPlaceBtn" type="button" class="btn primary small">Lấy vùng</button>
                 </div>
               </div>
 
               <div id="regionCenterWrap" class="region-tab-panel region-fields">
                 <label class="field"><span>Lat</span><input id="centerLat" type="number" step="0.000001" placeholder="21.03" /></label>
                 <label class="field"><span>Lng</span><input id="centerLng" type="number" step="0.000001" placeholder="105.80" /></label>
-                <label class="field"><span>Ban kinh (km)</span><input id="radiusKm" type="number" step="0.1" placeholder="5" /></label>
+                <label class="field"><span>Bán kính (km)</span><input id="radiusKm" type="number" step="0.1" placeholder="5" /></label>
               </div>
 
             <div id="regionDrawWrap" class="region-tab-panel region-fields" style="display: none;">
               <div class="field field-full draw-help">
-                <span>Ve vung tren ban do</span>
-                <div class="draw-tip">Dung nut ve hinh da giac o goc trai ban do, ve khoanh vung can quet.</div>
+                <span>Vẽ vùng tren ban do</span>
+                <div class="draw-tip">Dùng nút vẽ hình đa giác ở góc trái bản đồ, vẽ khoanh vùng cần quét.</div>
                 <div class="draw-actions">
-                  <button id="drawStartBtn" type="button" class="btn primary small">Bat dau ve</button>
-                  <button id="clearDrawBtn" type="button" class="btn ghost small">Xoa vung ve</button>
+                  <button id="drawStartBtn" type="button" class="btn primary small">Bắt đầu vẽ</button>
+                  <button id="clearDrawBtn" type="button" class="btn ghost small">Xóa vùng vẽ</button>
                 </div>
               </div>
             </div>
             </div>
 
             <div class="form-section">
-              <div class="form-section-title">3. Tham so quet</div>
+              <div class="form-section-title">3. Tham số quét</div>
               <div class="field-row">
                 <label class="field">
-                  <span>Gioi han</span>
+                  <span>Giới hạn</span>
                   <select id="limitMode">
-                    <option value="limited" selected>Co gioi han</option>
-                    <option value="unlimited">Khong gioi han</option>
+                    <option value="limited" selected>Có giới hạn</option>
+                    <option value="unlimited">Không giới hạn</option>
                   </select>
                 </label>
                 <label class="field" id="limitFieldWrap">
-                  <span>So luong</span>
+                  <span>Số lượng</span>
                   <input id="limit" type="number" min="1" step="1" value="30" />
                 </label>
                 <label class="field">
-                  <span>Kich co o (zoom)</span>
+                  <span>Kích cỡ ô (zoom)</span>
                   <select id="gridZoom">
-                    <option value="15">15 (o rat to)</option>
-                    <option value="16">16 (o to hon)</option>
+                    <option value="15">15 (ô rất to)</option>
+                    <option value="16">16 (ô to hơn)</option>
                     <option value="17">17</option>
-                    <option value="18" selected>18 (o nho, chi tiet)</option>
+                    <option value="18" selected>18 (ô nhỏ, chi tiết)</option>
                   </select>
                 </label>
               </div>
             </div>
 
             <div class="form-section">
-              <div class="form-section-title">4. Tuy chon nhanh</div>
+              <div class="form-section-title">4. Tùy chọn nhanh</div>
               <label class="field checkbox field-full">
                 <input id="includeOutsidePoints" type="checkbox" checked />
-                <span>Dua ca diem ngoai vung vao bang</span>
+                <span>Đưa cả điểm ngoài vùng vào bảng</span>
               </label>
             </div>
 
             <details class="form-section advanced">
-              <summary class="form-section-title">Nang cao</summary>
+              <summary class="form-section-title">Nâng cao</summary>
               <div class="advanced-body">
                 <label class="field field-full">
-                  <span>Link Google Maps</span>
+                  <span>Liên kết Google Maps</span>
                   <div class="input-with-btn">
-                    <input id="mapLinkInput" type="text" placeholder="Dan link de lay toa do" />
-                    <button id="applyMapLinkBtn" type="button" class="btn ghost small">Ap dung</button>
+                    <input id="mapLinkInput" type="text" placeholder="Dán link để lấy tọa độ" />
+                    <button id="applyMapLinkBtn" type="button" class="btn ghost small">Áp dụng</button>
                   </div>
                 </label>
                 <label class="field checkbox field-full" id="headfulWrap">
                   <input id="headful" type="checkbox" checked />
-                  <span>Mo trinh duyet (CAPTCHA)</span>
+                  <span>Mở trình duyệt (CAPTCHA)</span>
                 </label>
                 <label class="field field-full">
                   <span>2Captcha API Key</span>
-                  <input id="captchaApiKey" type="text" placeholder="Tu dong giai CAPTCHA (de trong neu khong dung)" autocomplete="off" />
+                  <input id="captchaApiKey" type="text" placeholder="Tự động giải CAPTCHA (để trống nếu không dùng)" autocomplete="off" />
                 </label>
+                <div class="field field-full selector-config">
+                  <div class="selector-config-head">
+                    <span>Cấu hình selector Google Maps</span>
+                    <span id="selectorConfigPath" class="selector-config-path"></span>
+                  </div>
+                  <textarea
+                    id="mapSelectorsInput"
+                    rows="14"
+                    spellcheck="false"
+                    placeholder="JSON selector config sẽ hiện ở đây"
+                  ></textarea>
+                  <div class="selector-config-actions">
+                    <button id="reloadSelectorsBtn" type="button" class="btn ghost small">Tải lại</button>
+                    <button id="resetSelectorsBtn" type="button" class="btn ghost small">Mặc định</button>
+                    <button id="saveSelectorsBtn" type="button" class="btn primary small">Lưu cấu hình</button>
+                  </div>
+                  <div class="selector-config-note">
+                    Mẫu mặc định chính là selector mà hệ thống đang dùng hiện tại. Khi Google đổi HTML, admin có thể chỉnh JSON rồi lưu lại.
+                  </div>
+                </div>
               </div>
             </details>
           </div>
 
           <div class="actions">
             <div class="actions-group">
-              <button id="startBtn" class="btn primary">Bat dau</button>
-              <button id="stopBtn" class="btn ghost" disabled>Dung lai</button>
+              <button id="startBtn" class="btn primary">Bắt đầu</button>
+              <button id="stopBtn" class="btn ghost" disabled>Dừng lại</button>
             </div>
             <div class="actions-group">
               <button id="exportXlsx" class="btn" disabled>Export Excel</button>
@@ -172,16 +234,16 @@
           </div>
 
           <div class="log">
-            <div class="panel-title">Nhat ky</div>
+            <div class="panel-title">Nhật ký</div>
             <div id="logStream" class="log-stream"></div>
           </div>
         </section>
 
         <section class="panel map-panel">
-          <div class="panel-title">Ban do + Trang thai</div>
+          <div class="panel-title">Bản đồ + Trạng thái</div>
           <div class="status-row">
             <div>
-              <div class="status-label">Trang thai</div>
+              <div class="status-label">Trạng thái</div>
               <div id="status" class="status-value">Idle</div>
             </div>
             <div class="status-progress">
@@ -193,7 +255,7 @@
           </div>
           <div id="mapCenterControls" class="map-controls">
             <div class="search-box">
-              <input id="mapSearch" type="text" placeholder="Tim khu vuc de ve (dia chi, quan, phuong...)" />
+              <input id="mapSearch" type="text" placeholder="Tìm khu vực để vẽ (địa chỉ, quận, phường...)" />
               <div id="searchResults" class="search-results"></div>
             </div>
             <button id="locateBtn" class="btn ghost">Vi tri hien tai</button>
@@ -206,7 +268,7 @@
       <section class="panel results-panel">
         <div class="panel-title">Bang du lieu</div>
         <div class="table-wrap">
-          <table>
+          <table class="results-table">
             <thead>
               <tr>
                     <th>Ten</th>
@@ -227,10 +289,12 @@
         </div>
       </section>
     </main>
+    </div>
 
     <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js" crossorigin=""></script>
     <script src="https://unpkg.com/@turf/turf@6.5.0/turf.min.js" crossorigin=""></script>
     <script src="https://unpkg.com/@mapbox/mapbox-gl-draw@1.5.0/dist/mapbox-gl-draw.js" crossorigin=""></script>
+    <script src="/static/sidebar.js" defer></script>
     <script src="/static/app.js" defer></script>
   </body>
 </html>

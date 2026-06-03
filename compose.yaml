@@ -1,0 +1,50 @@
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: gg-map-mysql
+    restart: unless-stopped
+    command:
+      - --sort-buffer-size=4194304
+    environment:
+      MYSQL_DATABASE: gg_map_saas
+      MYSQL_USER: ggmap
+      MYSQL_PASSWORD: ggmap123
+      MYSQL_ROOT_PASSWORD: root123
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data_v2:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-proot123"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: gg-map-app
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: mysql://ggmap:ggmap123@mysql:3306/gg_map_saas
+      APP_USER: admin
+      APP_PASS: 123456
+      APP_DISPLAY_NAME: Quản trị viên
+      DEBUG_MODE: "false"
+      NEXT_PUBLIC_MAP_STYLE_URL: https://tiles.openfreemap.org/styles/liberty
+      MAP_CRAWL_PARALLEL_TABS: "1"
+      CRAWLER_HEADFUL_SUPPORTED: "false"
+      PUPPETEER_EXECUTABLE_PATH: /usr/bin/chromium
+      PORT: "3000"
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./config:/app/config
+      - ./output:/app/output
+
+volumes:
+  mysql_data_v2:

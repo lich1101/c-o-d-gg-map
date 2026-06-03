@@ -13,6 +13,17 @@ import union from '@turf/union';
 import { polygon as turfPolygon, multiPolygon as turfMultiPolygon, featureCollection } from '@turf/helpers';
 import * as topojson from 'topojson-client';
 import * as twocaptcha from './twocaptcha.js';
+import { supabase, SUPABASE_ENABLED } from './server/supabase.js';
+import { createAuth } from './server/auth.js';
+import { createRankRouter } from './server/rank/routes.js';
+import { createGetUrlRouter } from './server/get-url/routes.js';
+import {
+  MAP_SELECTORS_CONFIG_PATH,
+  getMapSelectors,
+  getDefaultMapSelectors,
+  saveMapSelectors,
+  resetMapSelectors
+} from './server/map-selector-config.js';
 
 puppeteer.use(StealthPlugin());
 
@@ -37,6 +48,14 @@ const DEBUG_MODE = (() => {
   if (!raw) return true;
   return !['0', 'false', 'no', 'off'].includes(raw);
 })();
+const MAP_CRAWL_PARALLEL_TABS = Math.min(
+  4,
+  Math.max(1, Number.parseInt(process.env.MAP_CRAWL_PARALLEL_TABS || '2', 10) || 2)
+);
+const MAP_PAGE_TIMEOUT_MS = Number.parseInt(process.env.MAP_PAGE_TIMEOUT_MS || '45000', 10) || 45000;
+const MAP_NAV_SETTLE_MS = Number.parseInt(process.env.MAP_NAV_SETTLE_MS || '900', 10) || 900;
+const MAP_PANEL_SETTLE_MS = Number.parseInt(process.env.MAP_PANEL_SETTLE_MS || '450', 10) || 450;
+const MAP_SCROLL_WAIT_MS = Number.parseInt(process.env.MAP_SCROLL_WAIT_MS || '180', 10) || 180;
 
 if (!process.env.API_KEY) {
   console.log(`API key (tu dong tao): ${API_KEY}`);
@@ -44,8 +63,44 @@ if (!process.env.API_KEY) {
 if (!process.env.APP_USER || !process.env.APP_PASS) {
   console.log(`Dang dung tai khoan mac dinh: ${APP_USER} / ${APP_PASS}`);
 }
+if (!SUPABASE_ENABLED) {
+  console.log('Supabase chua duoc cau hinh. Cac tinh nang luu data/thu hang tu khoa se bi khoa.');
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const MAP_BLOCKED_RESOURCE_TYPES = new Set(['font', 'media']);
+const MAP_BLOCKED_URL_PARTS = ['doubleclick.net', 'googlesyndication.com', 'googleadservices.com', '/gen_204'];
+const joinSelectors = (selectors) => (Array.isArray(selectors) ? selectors.filter(Boolean).join(', ') : '');
+
+const configureMapPageForSpeed = async (
+  page,
+  { blockAssets = false, blockedResourceTypes = MAP_BLOCKED_RESOURCE_TYPES } = {}
+) => {
+  if (!page || page.__mapSpeedConfigured) return;
+  page.__mapSpeedConfigured = true;
+  page.setDefaultTimeout(MAP_PAGE_TIMEOUT_MS);
+  page.setDefaultNavigationTimeout(MAP_PAGE_TIMEOUT_MS);
+  if (!blockAssets) return;
+  try {
+    await page.setRequestInterception(true);
+  } catch (_) {
+    return;
+  }
+  page.on('request', (req) => {
+    try {
+      if (typeof req.isInterceptResolutionHandled === 'function' && req.isInterceptResolutionHandled()) return;
+      const type = req.resourceType();
+      const url = req.url().toLowerCase();
+      if (blockedResourceTypes.has(type) || MAP_BLOCKED_URL_PARTS.some((part) => url.includes(part))) {
+        req.abort();
+      } else {
+        req.continue();
+      }
+    } catch (_) {
+      try { req.continue(); } catch (_) {}
+    }
+  });
+};
 
 /**
  * Phát hiện và giải CAPTCHA trên trang
@@ -315,13 +370,24 @@ const buildSearchUrl = (keyword, centerLat, centerLng, radiusKm, boundary, force
 };
 
 const getText = async (page, selectors) => {
-  for (const sel of selectors) {
-    const el = await page.$(sel);
-    if (!el) continue;
-    const text = await page.evaluate((node) => node.textContent?.trim() || '', el);
-    if (text) return text;
-  }
-  return '';
+  return page.evaluate((selectorsToCheck) => {
+    const isVisible = (el) => {
+      if (!el) return false;
+      const style = window.getComputedStyle(el);
+      if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
+
+    for (const sel of selectorsToCheck) {
+      const nodes = Array.from(document.querySelectorAll(sel));
+      for (const node of nodes) {
+        const text = node.textContent?.trim() || '';
+        if (isVisible(node) && text) return text;
+      }
+    }
+    return '';
+  }, selectors);
 };
 
 const stripUrlParams = (url) => {
@@ -372,25 +438,27 @@ function normalizePlaceUrl(url) {
 
 /** Trích xuất thông tin place từ DOM (dùng chung cho trang place và panel overlay) */
 const extractPlaceInfoFromDOM = async (page) => {
-  const name = await getText(page, [
-    'h1.DUwDvf',
-    'h1.fontHeadlineLarge',
-    'h1[role="heading"]'
-  ]);
+  const selectorConfig = getMapSelectors();
 
-  const category = await getText(page, [
-    'button[jsaction*="pane.rating.category"]',
-    'button.DkEaL',
-    'div.fontBodyMedium span:nth-child(1)'
-  ]);
+  const name = await getText(page, selectorConfig.placeTitle);
 
-  const rating = await getText(page, [
-    'div.F7nice span[aria-hidden="true"]',
-    'span[aria-label*="sao"][aria-hidden="true"]',
-    'span[aria-label*="stars"][aria-hidden="true"]'
-  ]);
+  const category = await getText(page, selectorConfig.placeCategory);
 
-  const reviewCount = await page.evaluate(() => {
+  const rating = await getText(page, selectorConfig.placeRating);
+
+  const reviewCount = await page.evaluate((cfg) => {
+    const isVisible = (el) => {
+      if (!el) return false;
+      const style = window.getComputedStyle(el);
+      if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
+    const selectAll = (selectors) => {
+      const query = Array.isArray(selectors) ? selectors.filter(Boolean).join(', ') : '';
+      return query ? Array.from(document.querySelectorAll(query)) : [];
+    };
+
     const normalizeCount = (value) => {
       if (!value) return '';
       const raw = String(value).trim();
@@ -416,62 +484,75 @@ const extractPlaceInfoFromDOM = async (page) => {
     };
 
     // 1) Nut bieu do review (mot so layout cu)
-    const chartBtn = document.querySelector('button[jsaction*="pane.reviewChart"]');
-    if (chartBtn) {
+    for (const chartBtn of selectAll(cfg.reviewChartButtons)) {
+      if (!isVisible(chartBtn)) continue;
       const fromChart = extractFromText(chartBtn.textContent || chartBtn.getAttribute('aria-label') || '');
       if (fromChart) return fromChart;
     }
 
     // 2) Khoi rating chinh (layout cu / moi)
-    const ratingBlock = document.querySelector('div.F7nice, [class*="fontBodyMedium"], [class*="fontBodySmall"]');
-    const fromBlock = extractFromText(ratingBlock?.textContent || '');
-    if (fromBlock) return fromBlock;
+    for (const ratingBlock of selectAll(cfg.reviewBlocks)) {
+      if (!isVisible(ratingBlock)) continue;
+      const fromBlock = extractFromText(ratingBlock.textContent || '');
+      if (fromBlock) return fromBlock;
+    }
 
     // 3) Span role="img" aria-label="59 reviews" (layout moi)
-    const spanImg = document.querySelector('span[role="img"][aria-label*="review"], span[role="img"][aria-label*="đánh giá"]');
-    if (spanImg) {
+    const spanImgs = selectAll(cfg.reviewBadge);
+    for (const spanImg of spanImgs) {
+      if (!isVisible(spanImg)) continue;
       const fromImg = extractFromText(spanImg.getAttribute('aria-label') || spanImg.textContent || '');
       if (fromImg) return fromImg;
     }
 
     // 4) Phuong an du phong: bat so tu aria-label tong quat
-    const ariaEls = Array.from(
-      document.querySelectorAll('[aria-label*="đánh giá"], [aria-label*="review"], [aria-label*="reviews"]')
-    );
+    const ariaEls = selectAll(cfg.reviewAria);
     for (const el of ariaEls) {
+      if (!isVisible(el)) continue;
       const fromAria = extractFromText(el?.getAttribute('aria-label') || '');
       if (fromAria) return fromAria;
     }
 
     // 5) Nut/label review trong panel (layout moi)
-    const reviewBtn = document.querySelector(
-      'button[jsaction*="pane.review"], button[jsaction*="pane.rating"], button[jsaction*="pane.rating.moreReviews"]'
-    );
-    if (reviewBtn) {
+    const reviewBtns = selectAll(cfg.reviewButtons);
+    for (const reviewBtn of reviewBtns) {
+      if (!isVisible(reviewBtn)) continue;
       const fromBtn = extractFromText(reviewBtn.textContent || reviewBtn.getAttribute('aria-label') || '');
       if (fromBtn) return fromBtn;
     }
 
     // 6) Tim trong cac element gan rating
-    const nearRating = Array.from(
-      document.querySelectorAll('div.F7nice span, div.F7nice button, div[role="button"], button[aria-label*="review"], button[aria-label*="đánh giá"]')
-    );
+    const nearRating = selectAll(cfg.reviewNearRating);
     for (const el of nearRating) {
+      if (!isVisible(el)) continue;
       const fromEl = extractFromText(el.textContent || el.getAttribute('aria-label') || '');
       if (fromEl) return fromEl;
     }
 
     return '';
-  });
+  }, selectorConfig);
 
-  const info = await page.evaluate(() => {
+  const info = await page.evaluate((cfg) => {
+    const isVisible = (el) => {
+      if (!el) return false;
+      const style = window.getComputedStyle(el);
+      if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
+
+    const firstVisible = (selectors) => {
+      const query = Array.isArray(selectors) ? selectors.filter(Boolean).join(', ') : '';
+      return query ? Array.from(document.querySelectorAll(query)).find((el) => isVisible(el)) || null : null;
+    };
+
     const byDataId = (id) => {
-      const el = document.querySelector(`[data-item-id="${id}"]`);
+      const el = firstVisible([`[data-item-id="${id}"]`]);
       if (!el) return '';
       return (el.textContent || '').trim();
     };
 
-    const websiteEl = document.querySelector('a[data-item-id="authority"], a[data-item-id="website"]');
+    const websiteEl = firstVisible(cfg.websiteLinks);
     const website = websiteEl?.getAttribute('href') || (websiteEl?.textContent || '').trim();
 
     const normalizePhone = (value) => {
@@ -480,25 +561,14 @@ const extractPlaceInfoFromDOM = async (page) => {
     };
 
     let phone = '';
-    const telLink = document.querySelector('a[href^="tel:"]');
+    const telLink = firstVisible(cfg.phoneLinks);
     if (telLink?.getAttribute('href')) {
       phone = normalizePhone(telLink.getAttribute('href'));
     }
 
     if (!phone) {
-      const phoneSelectors = [
-        'button[data-item-id="phone"]',
-        'button[data-item-id^="phone"]',
-        'button[aria-label*="Sao chép số điện thoại"]',
-        'button[aria-label*="Copy phone number"]',
-        'button[data-tooltip*="Sao chép số điện thoại"]',
-        'button[data-tooltip*="Copy phone number"]',
-        'button[aria-label*="Call"]',
-        'button[aria-label*="Gọi"]'
-      ];
-
-      for (const sel of phoneSelectors) {
-        const el = document.querySelector(sel);
+      for (const sel of cfg.phoneButtons || []) {
+        const el = firstVisible([sel]);
         if (!el) continue;
         const dataId = el.getAttribute('data-item-id') || '';
         const aria = el.getAttribute('aria-label') || '';
@@ -511,14 +581,26 @@ const extractPlaceInfoFromDOM = async (page) => {
       }
     }
 
-    let address = byDataId('address');
+    let address = '';
+    for (const dataItem of cfg.addressDataItems || []) {
+      address = byDataId(dataItem);
+      if (address) break;
+    }
     if (!address) {
-      const addrBtn = document.querySelector('button[data-item-id="address"], button[aria-label*="Sao chép địa chỉ"], button[aria-label*="Copy address"]');
+      const addrBtn = firstVisible(cfg.addressButtons);
       address = (addrBtn?.getAttribute('aria-label') || addrBtn?.getAttribute('data-tooltip') || '').replace(/^(Sao chép địa chỉ|Copy address)[:\s]*/i, '').trim();
     }
 
-    const plusCode = byDataId('oloc');
-    const openingHours = byDataId('oh');
+    let plusCode = '';
+    for (const dataItem of cfg.plusCodeDataItems || []) {
+      plusCode = byDataId(dataItem);
+      if (plusCode) break;
+    }
+    let openingHours = '';
+    for (const dataItem of cfg.openingHoursDataItems || []) {
+      openingHours = byDataId(dataItem);
+      if (openingHours) break;
+    }
 
     if (address) {
       address = address.substring(1);
@@ -526,7 +608,7 @@ const extractPlaceInfoFromDOM = async (page) => {
     }
 
     return { address, phone, website, plusCode, openingHours };
-  });
+  }, selectorConfig);
 
   return { name, category, rating, reviewCount, info };
 };
@@ -558,17 +640,12 @@ const extractPlaceDetails = async (page) => {
 
 /** Trích xuất từ panel overlay (click item trong danh sách, không chuyển trang) */
 const extractFromPanel = async (page, placeUrl) => {
-  const panelSelectors = [
-    'h1.DUwDvf',
-    'h1.fontHeadlineLarge',
-    'h1[role="heading"]',
-    '[data-item-id="address"]'
-  ];
+  const panelSelectors = getMapSelectors().panelReady;
   await Promise.race(
     panelSelectors.map((sel) => page.waitForSelector(sel, { timeout: 8000 }))
   ).catch(() => {});
   // Panel thường hiển thị khá nhanh, chỉ cần chờ ngắn.
-  await sleep(700);
+  await sleep(MAP_PANEL_SETTLE_MS);
   const { name, category, rating, reviewCount, info } = await extractPlaceInfoFromDOM(page);
   const norm = normalizePlaceUrl(placeUrl);
   const normUrl = norm.url;
@@ -588,6 +665,76 @@ const extractFromPanel = async (page, placeUrl) => {
     map_url: normUrl,
     place_id: norm.placeId || null
   };
+};
+
+const waitForMapSurface = async (page, timeoutMs = Math.max(2200, MAP_NAV_SETTLE_MS * 4)) => {
+  const selectors = getMapSelectors().mapSurface;
+  await Promise.race(
+    selectors.map((sel) => page.waitForSelector(sel, { timeout: timeoutMs }))
+  ).catch(() => {});
+  await sleep(Math.min(160, MAP_NAV_SETTLE_MS));
+};
+
+const getPanelSignature = async (page) => {
+  try {
+    return await page.evaluate((cfg) => {
+      const isVisible = (el) => {
+        if (!el) return false;
+        const style = window.getComputedStyle(el);
+        if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      };
+
+      const pick = (selectors) => {
+        for (const sel of selectors) {
+          const nodes = Array.from(document.querySelectorAll(sel));
+          for (const node of nodes) {
+            const text = node.textContent?.trim();
+            if (isVisible(node) && text) return text;
+          }
+        }
+        return '';
+      };
+
+      const title = pick(cfg.placeTitle || []);
+      const address = pick([...(cfg.addressButtons || []), ...((cfg.addressDataItems || []).map((id) => `[data-item-id="${id}"]`))]);
+      return `${title}||${address}`;
+    }, getMapSelectors());
+  } catch (_) {
+    return '';
+  }
+};
+
+const waitForPanelContentChange = async (page, previousSignature) => {
+  await page.waitForFunction((prev, cfg) => {
+    const isVisible = (el) => {
+      if (!el) return false;
+      const style = window.getComputedStyle(el);
+      if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
+
+    const pick = (selectors) => {
+      for (const sel of selectors) {
+        const nodes = Array.from(document.querySelectorAll(sel));
+        for (const node of nodes) {
+          const text = node.textContent?.trim();
+          if (isVisible(node) && text) return text;
+        }
+      }
+      return '';
+    };
+
+    const title = pick(cfg.placeTitle || []);
+    const address = pick([...(cfg.addressButtons || []), ...((cfg.addressDataItems || []).map((id) => `[data-item-id="${id}"]`))]);
+    const signature = `${title}||${address}`;
+    if (!signature) return false;
+    if (!prev) return true;
+    return signature !== prev;
+  }, { timeout: Math.max(2200, MAP_PANEL_SETTLE_MS * 4) }, previousSignature, getMapSelectors()).catch(() => {});
+  await sleep(Math.min(120, MAP_PANEL_SETTLE_MS));
 };
 
 /**
@@ -611,9 +758,10 @@ const normalizeFeedHref = (href) => stripUrlParams(href);
  * Lấy danh sách link từ feed hiện tại (chưa scroll)
  */
 const getLinksFromFeed = async (page) => {
-  const links = await page.$$eval('div[role="feed"] a[href*="/maps/place/"]', (els) =>
-    els.map((e) => e.href)
-  );
+  const selectors = getMapSelectors().feedItemLinks;
+  const query = joinSelectors(selectors);
+  if (!query) return [];
+  const links = await page.$$eval(query, (els) => els.map((e) => e.href));
   return links.map((l) => normalizeFeedHref(l));
 };
 
@@ -621,26 +769,138 @@ const getLinksFromFeed = async (page) => {
  * Click vào item trong feed theo href (mở panel chi tiết)
  */
 const clickFeedItemByHref = async (page, href) => {
-  const clicked = await page.evaluate((targetHref) => {
-    const links = document.querySelectorAll('div[role="feed"] a[href*="/maps/place/"]');
-    for (const a of links) {
-      const normalized = a.href.split('#')[0].split('?')[0];
-      if (normalized === targetHref) {
-        a.scrollIntoView({ block: 'center' });
-        a.click();
-        return true;
+  const selectors = getMapSelectors().feedItemLinks;
+  const query = joinSelectors(selectors);
+  if (!query) throw new Error('Chua cau hinh selector link feed');
+
+  const linkHandles = await page.$$(query);
+  try {
+    for (const handle of linkHandles) {
+      const normalized = await handle.evaluate((node) => String(node?.href || '').split('#')[0].split('?')[0]);
+      if (normalized === href) {
+        const clickableHandle = await handle.evaluateHandle((node, containerSelectors) => {
+          if (!node) return null;
+          const selectorsToCheck = Array.isArray(containerSelectors) ? containerSelectors : [];
+          for (const selector of selectorsToCheck) {
+            if (!selector) continue;
+            const container = node.closest(selector);
+            if (container) return container;
+          }
+          return node;
+        }, getMapSelectors().feedCardContainers || []);
+
+        const clickableElement = clickableHandle?.asElement?.() || handle;
+        await clickableElement.evaluate((node) => node.scrollIntoView({ block: 'center', inline: 'nearest' }));
+        await sleep(200);
+        await clickableElement.click({ delay: 60 });
+        await clickableHandle?.dispose?.().catch(() => {});
+        return;
       }
     }
-    return false;
-  }, href);
-  if (!clicked) throw new Error('Khong tim thay item trong feed');
+    throw new Error('Khong tim thay item trong feed');
+  } finally {
+    await Promise.all(linkHandles.map((handle) => handle.dispose().catch(() => {}))).catch(() => {});
+  }
+};
+
+const extractFromFeedCard = async (page, placeUrl) => {
+  const selectorConfig = getMapSelectors();
+  const normalizedTarget = normalizeFeedHref(placeUrl);
+  const cardData = await page.evaluate((targetHref, cfg) => {
+    const normalizeHref = (href) => String(href || '').split('#')[0].split('?')[0];
+    const isVisible = (el) => {
+      if (!el) return false;
+      const style = window.getComputedStyle(el);
+      if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
+    const queryAll = (selectors, root = document) => {
+      const query = Array.isArray(selectors) ? selectors.filter(Boolean).join(', ') : '';
+      return query ? Array.from(root.querySelectorAll(query)) : [];
+    };
+    const firstVisibleText = (selectors, root) => {
+      for (const node of queryAll(selectors, root)) {
+        const text = node.textContent?.trim() || '';
+        if (isVisible(node) && text) return text;
+      }
+      return '';
+    };
+    const linesFromRow = (row) =>
+      String(row?.innerText || row?.textContent || '')
+        .split('\n')
+        .map((part) => part.replace(/\s+/g, ' ').trim())
+        .filter(Boolean);
+
+    const linkNode = queryAll(cfg.feedItemLinks).find((node) => normalizeHref(node.href) === targetHref);
+    if (!linkNode) return null;
+
+    let card = null;
+    for (const selector of cfg.feedCardContainers || []) {
+      if (!selector) continue;
+      const candidate = linkNode.closest(selector);
+      if (candidate) {
+        card = candidate;
+        break;
+      }
+    }
+    if (!card) card = linkNode.closest('div[role="article"]') || linkNode.parentElement;
+    if (!card) return null;
+
+    const title = firstVisibleText(cfg.feedCardTitle, card);
+    const rating = firstVisibleText(cfg.feedCardRatingValue, card);
+    const metaRows = queryAll(cfg.feedCardMetaRows, card).filter((node) => isVisible(node));
+
+    let category = '';
+    let address = '';
+    let openingHours = '';
+
+    for (const row of metaRows) {
+      const line = linesFromRow(row).join(' · ');
+      if (!line) continue;
+      if (!category) {
+        const parts = line.split('·').map((part) => part.trim()).filter(Boolean);
+        if (parts.length >= 2) {
+          category = parts[0];
+          address = parts[parts.length - 1];
+          continue;
+        }
+      }
+      if (!openingHours && /(open|close|closes|opening|đóng cửa|mở cửa)/i.test(line)) {
+        openingHours = line;
+      }
+    }
+
+    return { title, rating, category, address, openingHours };
+  }, normalizedTarget, selectorConfig);
+
+  if (!cardData?.title) return null;
+
+  const norm = normalizePlaceUrl(placeUrl);
+  const normUrl = norm.url;
+  const { lat, lng } = extractLatLng(normUrl);
+  return {
+    name: cardData.title,
+    category: cardData.category,
+    rating: cardData.rating,
+    review_count: '',
+    address: cardData.address,
+    phone: '',
+    website: '',
+    plus_code: '',
+    opening_hours: cardData.openingHours,
+    lat,
+    lng,
+    map_url: normUrl,
+    place_id: norm.placeId || null
+  };
 };
 
 /**
  * Cuộn feed để tải thêm địa điểm
  * Google Maps: feed nằm trong scrollable pane. Thử nhiều cách: scroll feed, scroll pane cha, Page Down
  */
-const scrollFeed = async (page, waitMs = 300, boost = false) => {
+const scrollFeed = async (page, waitMs = MAP_SCROLL_WAIT_MS, boost = false) => {
   await page.evaluate((repeat) => {
     const feed = document.querySelector('div[role="feed"]');
     if (feed) {
@@ -670,12 +930,22 @@ const scrollFeed = async (page, waitMs = 300, boost = false) => {
   await sleep(waitMs);
 };
 
+const getFeedBatchTarget = (job) => {
+  if (job.unlimited) return 30;
+  const remaining = Math.max(job.limit - job.results.length, 0);
+  if (remaining <= 0) return 0;
+  return Math.min(Math.max(remaining + 8, 16), Math.max(remaining * 2, 24));
+};
+
 /**
- * Luồng 1 tab: Đầu tiên CHỈ cuộn để nạp toàn bộ danh sách, sau đó mới click từng item để trích xuất.
- * Như vậy, mọi điểm lấy ra đều xuất phát từ danh sách của vùng/hình chữ nhật hiện tại, tránh "lan" sang vùng khác.
+ * Quét feed theo từng lô nhỏ:
+ * - Chỉ cuộn đến khi gom đủ một lô địa điểm cần xử lý.
+ * - Trích xuất xong lô hiện tại mới cuộn tiếp nếu còn thiếu kết quả.
+ * Cách này nhanh hơn đáng kể so với cuộn toàn bộ feed rồi mới bắt đầu click từng item.
  */
 const collectAndExtractStreaming = async (page, job, searchUrl, onProgress, isCancelled) => {
   const visitedLinks = new Set();
+  const queuedLinks = new Set();
   const hasBoundary = job.boundary && job.boundary.coordinates;
   const hasRadiusFilter =
     !hasBoundary &&
@@ -686,159 +956,223 @@ const collectAndExtractStreaming = async (page, job, searchUrl, onProgress, isCa
 
   broadcast('log', {
     message: hasBoundary
-      ? '1 tab: Cuon het danh sach + trich xuat (loc theo bien gioi vung)...'
+      ? '1 tab: Cuộn feed theo lô + trích xuất (lọc theo biên giới vùng)...'
       : hasRadiusFilter
-        ? `1 tab: Cuon het danh sach + trich xuat (loc theo ban kinh ${job.radiusKm}km)...`
-        : '1 tab: Cuon het danh sach + trich xuat...'
+        ? `1 tab: Cuộn feed theo lô + trích xuất (lọc theo bán kính ${job.radiusKm}km)...`
+        : '1 tab: Cuộn feed theo lô + trích xuất...'
   });
 
-  // Giai doan 1: CHI cuon feed cho den khi Google Maps thong bao "You've reached the end of the list".
   let lastCount = 0;
   let lastIncreaseAt = Date.now();
+  let lastReportedCount = -1;
   const FEED_IDLE_LIMIT_MS = 5000;
-  for (;;) {
-    if (isCancelled() || job.cancelled || job.results.length >= job.limit) break;
-    const links = await getLinksFromFeed(page);
-    const count = links.length;
-    const now = Date.now();
-    if (count > lastCount) {
-      lastCount = count;
-      lastIncreaseAt = now;
-    }
-    const atEnd = await hasReachedEndOfList(page);
-    broadcast('log', { message: `Dang cuon danh sach... hien co ${count} dia diem trong feed.` });
-    if (atEnd) {
-      broadcast('log', { message: 'Google Maps thong bao da het danh sach trong feed ("You\'ve reached the end of the list").' });
-      break;
-    }
-    if (now - lastIncreaseAt >= FEED_IDLE_LIMIT_MS) {
-      broadcast('log', { message: `Khong co dia diem moi trong ${Math.round(FEED_IDLE_LIMIT_MS / 1000)}s, dung cuon feed va lay bang danh sach hien co.` });
-      break;
-    }
-    await scrollFeed(page, 300, true);
-  }
+  let feedExhausted = false;
 
-  // Giai doan 2: CHI click vao cac item trong danh sach da duoc cuon day du.
-  const allLinks = await getLinksFromFeed(page);
-  if (!allLinks.length) {
-    const totalLabelEmpty = job.unlimited ? '∞' : job.limit;
-    const regionLabelEmpty = hasBoundary ? 'bien gioi vung' : 'ban kinh';
-    broadcast('log', {
-      message: `Khong tim thay dia diem nao trong ${regionLabelEmpty} sau khi cuon. 0/${totalLabelEmpty} duoc lay.`
-    });
-    return;
-  }
+  const collectCandidateBatch = async () => {
+    const batch = [];
+    let skippedByLink = 0;
+    let idleReached = false;
+    const targetSize = getFeedBatchTarget(job);
 
-  const uniqueLinks = [];
-  let skippedByLink = 0;
-  for (const link of allLinks) {
-    const norm = normalizePlaceUrl(link);
-    const key = norm.placeId ? `pid:${norm.placeId}` : `url:${norm.cleanUrl || norm.url}`;
-    if (job.seenPlaceKeys && job.seenPlaceKeys.has(key)) {
-      skippedByLink++;
-      continue;
+    for (;;) {
+      if (isCancelled() || job.cancelled || job.results.length >= job.limit) {
+        return { batch, feedExhausted: true };
+      }
+
+      const links = await getLinksFromFeed(page);
+      const count = links.length;
+      const now = Date.now();
+
+      if (count > lastCount) {
+        lastCount = count;
+        lastIncreaseAt = now;
+      }
+
+      if (count !== lastReportedCount) {
+        lastReportedCount = count;
+        broadcast('log', { message: `Đang cuộn danh sách... hiện có ${count} địa điểm trong feed.` });
+      }
+
+      for (const link of links) {
+        if (targetSize > 0 && batch.length >= targetSize) break;
+        if (visitedLinks.has(link) || queuedLinks.has(link)) continue;
+        const norm = normalizePlaceUrl(link);
+        const key = norm.placeId ? `pid:${norm.placeId}` : `url:${norm.cleanUrl || norm.url}`;
+        if (job.seenPlaceKeys && job.seenPlaceKeys.has(key)) {
+          skippedByLink++;
+          continue;
+        }
+        if (job.seenPlaceKeys) job.seenPlaceKeys.add(key);
+        queuedLinks.add(link);
+        batch.push({ href: link, key });
+      }
+
+      if (skippedByLink > 0 && job.skippedDuplicates !== undefined) {
+        job.skippedDuplicates += skippedByLink;
+        broadcast('log', { message: `Đã lọc bỏ ${skippedByLink} địa điểm trùng ngay từ feed.` });
+        skippedByLink = 0;
+      }
+
+      const atEnd = await hasReachedEndOfList(page);
+      if (atEnd) {
+        broadcast('log', { message: 'Google Maps báo đã tới cuối danh sách feed.' });
+        return { batch, feedExhausted: true };
+      }
+
+      if (targetSize > 0 && batch.length >= targetSize) {
+        broadcast('log', { message: `Đã gom ${batch.length} địa điểm từ feed, chuyển sang trích xuất để tăng tốc.` });
+        return { batch, feedExhausted: false };
+      }
+
+      if (now - lastIncreaseAt >= FEED_IDLE_LIMIT_MS) {
+        idleReached = true;
+        break;
+      }
+
+      await scrollFeed(page, MAP_SCROLL_WAIT_MS, true);
     }
-    if (job.seenPlaceKeys) job.seenPlaceKeys.add(key);
-    uniqueLinks.push({ href: link, key });
-  }
 
-  if (skippedByLink > 0 && job.skippedDuplicates !== undefined) {
-    job.skippedDuplicates += skippedByLink;
-    broadcast('log', { message: `Da loc bo ${skippedByLink} diem trung tu danh sach feed (chua can click).` });
-  }
+    if (idleReached) {
+      broadcast('log', {
+        message: `Không có địa điểm mới trong ${Math.round(FEED_IDLE_LIMIT_MS / 1000)} giây, dùng danh sách hiện có để trích xuất tiếp.`
+      });
+    }
+    return { batch, feedExhausted: idleReached && batch.length === 0 };
+  };
 
   const totalLabel = job.unlimited ? '∞' : job.limit;
 
-  for (const item of uniqueLinks) {
-    const link = item.href;
-    if (job.cancelled || isCancelled()) break;
-    if (job.results.length >= job.limit) break;
+  while (!job.cancelled && !isCancelled() && job.results.length < job.limit) {
+    const { batch, feedExhausted: batchFeedExhausted } = await collectCandidateBatch();
+    feedExhausted = batchFeedExhausted;
 
-    if (visitedLinks.has(link)) continue;
-    visitedLinks.add(link);
-
-    try {
-      await clickFeedItemByHref(page, link);
-      // Panel load nhanh, giam thoi gian cho de tang toc.
-      await sleep(800);
-
-      if (job.captchaApiKey) {
-        await detectAndSolveCaptcha(page, job.captchaApiKey);
-      }
-
-      let detail;
-      try {
-        detail = await extractFromPanel(page, link);
-        if (!detail?.name) throw new Error('Panel chua load');
-      } catch (panelErr) {
-        broadcast('log', { message: `  -> Panel loi, mo trang place...` });
-        await page.goto(link, { waitUntil: 'domcontentloaded', timeout: 45000 });
-        await sleep(1200);
-        detail = await extractPlaceDetails(page);
-        await page.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
-        await sleep(1500);
-      }
-
-      let inside = true;
-      if (hasBoundary) {
-        inside = isWithinBoundary(Number(detail.lat), Number(detail.lng), job.boundary);
-      } else if (hasRadiusFilter) {
-        inside = isWithinRadius(Number(detail.lat), Number(detail.lng), job.centerLat, job.centerLng, job.radiusKm);
-      }
-
-      const key = `${Number(detail.lat).toFixed(5)}|${Number(detail.lng).toFixed(5)}|${(detail.name || '').slice(0, 80)}`;
-      if (job.seenKeys && job.seenKeys.has(key)) {
-        if (job.skippedDuplicates !== undefined) job.skippedDuplicates++;
-        broadcast('log', { message: '  -> Trung (trong hoac giua cac o), bo qua (chi hien 1 lan tren ban do/bang).' });
-        continue;
-      }
-      if (job.seenKeys) job.seenKeys.add(key);
-
-      const displayTotal = job.unlimited ? 0 : job.limit;
-
-      if (!inside) {
-        // Diem ngoai bien gioi / ngoai ban kinh: chi ve mau do tren ban do, khong dua vao bang ket qua.
-        broadcast('log', {
-          message: hasBoundary
-            ? '  -> Ngoai bien gioi vung (se hien mau do, khong dua vao bang).'
-            : `  -> Ngoai ban kinh ${job.radiusKm}km (se hien mau do, khong dua vao bang).`
-        });
-        broadcast('item', {
-          index: null,
-          total: displayTotal,
-          data: { ...detail, inside: false }
-        });
-      } else {
-        job.results.push(detail);
-        broadcast('log', {
-          message: `[${job.results.length}/${totalLabel}] Trich xuat (trong vung).`
-        });
-        broadcast('item', {
-          index: job.results.length,
-          total: displayTotal,
-          data: { ...detail, inside: true }
-        });
-        broadcast('status', { state: job.state, total: displayTotal, count: job.results.length });
-        if (onProgress) onProgress(job.results.length);
-      }
-    } catch (err) {
-      if (job.seenPlaceKeys && item?.key) job.seenPlaceKeys.delete(item.key);
-      broadcast('log', { message: `Khong the lay dia diem: ${err.message}` });
+    if (!batch.length) {
+      if (feedExhausted) break;
+      continue;
     }
+
+    let refreshFeedAfterBatchItem = false;
+    for (let batchIndex = 0; batchIndex < batch.length; batchIndex += 1) {
+      const item = batch[batchIndex];
+      const link = item.href;
+      if (job.cancelled || isCancelled() || job.results.length >= job.limit) break;
+
+      queuedLinks.delete(link);
+      if (visitedLinks.has(link)) continue;
+      visitedLinks.add(link);
+
+      try {
+        const previousSignature = await getPanelSignature(page);
+        await clickFeedItemByHref(page, link);
+        await waitForPanelContentChange(page, previousSignature);
+
+        if (job.captchaApiKey) {
+          await detectAndSolveCaptcha(page, job.captchaApiKey);
+        }
+
+        let detail;
+        try {
+          detail = await extractFromPanel(page, link);
+          if (!detail?.name) {
+            await sleep(Math.max(220, MAP_PANEL_SETTLE_MS));
+            detail = await extractFromPanel(page, link);
+          }
+          if (!detail?.name) throw new Error('Panel chưa tải xong');
+        } catch (panelErr) {
+          const feedCardDetail = await extractFromFeedCard(page, link).catch(() => null);
+          if (feedCardDetail?.name) {
+            broadcast('log', { message: '  -> Panel không ổn định, dùng dữ liệu từ thẻ danh sách để tránh reload.' });
+            detail = feedCardDetail;
+          } else {
+            broadcast('log', { message: '  -> Panel lỗi, chuyển sang trang chi tiết để lấy dữ liệu.' });
+            await page.goto(link, { waitUntil: 'domcontentloaded', timeout: MAP_PAGE_TIMEOUT_MS });
+            await waitForMapSurface(page);
+            detail = await extractPlaceDetails(page);
+            const wentBack = await page.goBack({ waitUntil: 'domcontentloaded', timeout: MAP_PAGE_TIMEOUT_MS }).catch(() => null);
+            if (wentBack) {
+              await waitForMapSurface(page);
+            } else {
+              await page.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: MAP_PAGE_TIMEOUT_MS });
+              await waitForMapSurface(page);
+            }
+            refreshFeedAfterBatchItem = true;
+          }
+        }
+
+        let inside = true;
+        if (hasBoundary) {
+          inside = isWithinBoundary(Number(detail.lat), Number(detail.lng), job.boundary);
+        } else if (hasRadiusFilter) {
+          inside = isWithinRadius(Number(detail.lat), Number(detail.lng), job.centerLat, job.centerLng, job.radiusKm);
+        }
+
+        const key = `${Number(detail.lat).toFixed(5)}|${Number(detail.lng).toFixed(5)}|${(detail.name || '').slice(0, 80)}`;
+        if (job.seenKeys && job.seenKeys.has(key)) {
+          if (job.skippedDuplicates !== undefined) job.skippedDuplicates++;
+          broadcast('log', { message: '  -> Trùng giữa các ô, bỏ qua để không hiển thị lặp.' });
+          continue;
+        }
+        if (job.seenKeys) job.seenKeys.add(key);
+
+        const displayTotal = job.unlimited ? 0 : job.limit;
+
+        if (!inside) {
+          broadcast('log', {
+            message: hasBoundary
+              ? '  -> Ngoài biên giới vùng, chỉ hiển thị trên bản đồ.'
+              : `  -> Ngoài bán kính ${job.radiusKm}km, chỉ hiển thị trên bản đồ.`
+          });
+          broadcast('item', {
+            index: null,
+            total: displayTotal,
+            data: { ...detail, inside: false }
+          });
+        } else {
+          job.results.push(detail);
+          broadcast('log', {
+            message: `[${job.results.length}/${totalLabel}] Đã trích xuất địa điểm trong vùng.`
+          });
+          broadcast('item', {
+            index: job.results.length,
+            total: displayTotal,
+            data: { ...detail, inside: true }
+          });
+          broadcast('status', { state: job.state, total: displayTotal, count: job.results.length });
+          if (onProgress) onProgress(job.results.length);
+        }
+      } catch (err) {
+        visitedLinks.delete(link);
+        if (job.seenPlaceKeys && item?.key) job.seenPlaceKeys.delete(item.key);
+        broadcast('log', { message: `Không thể lấy địa điểm: ${err.message}` });
+        if (String(err?.message || '').includes('item trong feed')) {
+          refreshFeedAfterBatchItem = true;
+        }
+      }
+
+      if (refreshFeedAfterBatchItem) {
+        for (let restIndex = batchIndex + 1; restIndex < batch.length; restIndex += 1) {
+          queuedLinks.delete(batch[restIndex].href);
+        }
+        broadcast('log', { message: 'Đã làm mới ngữ cảnh feed, sẽ quét lại danh sách đang hiển thị thay vì dùng batch cũ.' });
+        break;
+      }
+    }
+
+    if (feedExhausted) break;
+    if (refreshFeedAfterBatchItem) continue;
   }
 
   if (job.results.length < job.limit) {
     const totalLabelEnd = job.unlimited ? '∞' : job.limit;
-    const regionLabel = hasBoundary ? 'bien gioi vung' : 'ban kinh';
+    const regionLabel = hasBoundary ? 'biên giới vùng' : 'bán kính';
     broadcast('log', {
-      message: `Chi lay duoc ${job.results.length}/${totalLabelEnd} dia diem trong ${regionLabel}. Co the khong du dia diem trong khu vuc.`
+      message: `Chỉ lấy được ${job.results.length}/${totalLabelEnd} địa điểm trong ${regionLabel}. Có thể khu vực không đủ kết quả.`
     });
   }
 };
 
 let currentJob = null;
 const clients = new Set();
-const sessions = new Map();
 
 const broadcast = (event, payload) => {
   if (!DEBUG_MODE && event === 'log') return;
@@ -856,52 +1190,14 @@ const closeBrowserSafely = async (job) => {
   }
 };
 
-const parseCookies = (req) => {
-  const header = req.headers.cookie || '';
-  return header.split(';').reduce((acc, part) => {
-    const [key, ...rest] = part.trim().split('=');
-    if (!key) return acc;
-    acc[key] = decodeURIComponent(rest.join('='));
-    return acc;
-  }, {});
-};
-
-const createSession = () => {
-  const token = crypto.randomBytes(24).toString('hex');
-  const expiresAt = Date.now() + SESSION_TTL_MS;
-  sessions.set(token, expiresAt);
-  return token;
-};
-
-const isValidSession = (token) => {
-  if (!token) return false;
-  const expiresAt = sessions.get(token);
-  if (!expiresAt) return false;
-  if (Date.now() > expiresAt) {
-    sessions.delete(token);
-    return false;
-  }
-  return true;
-};
-
-const hasApiKey = (req) => {
-  const key = req.get('x-api-key') || req.query.api_key;
-  return key && key === API_KEY;
-};
-
-const requireAuth = (req, res, next) => {
-  const cookies = parseCookies(req);
-  const token = cookies[SESSION_COOKIE];
-  if (isValidSession(token) || hasApiKey(req)) {
-    return next();
-  }
-
-  if (req.path.startsWith('/api/')) {
-    return res.status(401).json({ error: 'Chua dang nhap hoac sai API key.' });
-  }
-
-  return res.redirect('/login');
-};
+const { requireAuth, loginHandler, logoutHandler } = createAuth({
+  appUser: APP_USER,
+  appPass: APP_PASS,
+  apiKey: API_KEY,
+  sessionCookie: SESSION_COOKIE,
+  sessionTtlMs: SESSION_TTL_MS,
+  supabase
+});
 
 /** Xóa tất cả file xlsx/csv cũ trong output */
 const clearOutputFiles = async () => {
@@ -969,10 +1265,15 @@ const runJob = async (job) => {
     job.seenKeys = new Set();
     job.seenPlaceKeys = new Set();
     job.skippedDuplicates = 0;
-    // Luon chay 1 tab song song (on dinh hon, de quan sat hon).
-    const maxParallel = 1;
+    // Khi mở trình duyệt để quan sát trực tiếp, giữ 1 tab để tránh nhiều cửa sổ nhảy qua lại.
+    const requestedParallel = Math.min(job.parallelTabs || MAP_CRAWL_PARALLEL_TABS, 4);
+    const maxParallel = job.headful ? 1 : requestedParallel;
     const onProgress = (count) => broadcast('status', { state: job.state, total: job.unlimited ? 0 : job.limit, count });
     const isCancelled = () => job.cancelled;
+
+    if (job.headful && requestedParallel > 1) {
+      broadcast('log', { message: 'Đang ở chế độ mở trình duyệt, tạm dùng 1 tab để tránh nhảy tab và reload gây khó theo dõi.' });
+    }
 
     if (hasBoundary) {
       if (cells.length === 0) {
@@ -1022,15 +1323,15 @@ const runJob = async (job) => {
           });
 
           page = await job.browser.newPage();
-          page.setDefaultTimeout(60000);
+          await configureMapPageForSpeed(page);
           if (!job.page) job.page = page; // giữ tham chiếu 1 page đầu tiên
 
           broadcast('log', {
-            message: `Tab ${workerId + 1}: dang quet o ${cellIndex + 1}/${totalCells}...`
+            message: `Tab ${workerId + 1}: đang quét ô ${cellIndex + 1}/${totalCells}...`
           });
 
-          await page.goto(searchUrl, { waitUntil: 'domcontentloaded' });
-          await sleep(2000);
+          await page.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: MAP_PAGE_TIMEOUT_MS });
+          await waitForMapSurface(page);
 
           if (job.captchaApiKey) {
             await detectAndSolveCaptcha(page, job.captchaApiKey);
@@ -1129,26 +1430,8 @@ app.get('/login', (req, res) => {
   res.sendFile(path.join(PUBLIC_DIR, 'login.html'));
 });
 
-app.post('/api/login', (req, res) => {
-  const username = String(req.body?.username || '').trim();
-  const password = String(req.body?.password || '').trim();
-
-  if (username !== APP_USER || password !== APP_PASS) {
-    return res.status(401).json({ error: 'Sai tai khoan hoac mat khau.' });
-  }
-
-  const token = createSession();
-  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`);
-  return res.json({ ok: true });
-});
-
-app.post('/api/logout', (req, res) => {
-  const cookies = parseCookies(req);
-  const token = cookies[SESSION_COOKIE];
-  if (token) sessions.delete(token);
-  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`);
-  return res.json({ ok: true });
-});
+app.post('/api/login', loginHandler);
+app.post('/api/logout', logoutHandler);
 
 app.use(requireAuth);
 
@@ -1156,9 +1439,51 @@ app.get('/', (req, res) => {
   res.sendFile(path.join(PUBLIC_DIR, 'index.html'));
 });
 
-app.get('/api/config', (req, res) => {
-  res.json({ debugMode: DEBUG_MODE });
+app.get('/rank', (req, res) => {
+  res.sendFile(path.join(PUBLIC_DIR, 'rank.html'));
 });
+
+app.get('/get-url', (req, res) => {
+  res.sendFile(path.join(PUBLIC_DIR, 'get-url.html'));
+});
+
+app.get('/api/config', (req, res) => {
+  res.json({
+    debugMode: DEBUG_MODE,
+    supabaseEnabled: SUPABASE_ENABLED,
+    mapSelectorsConfigPath: MAP_SELECTORS_CONFIG_PATH
+  });
+});
+
+app.get('/api/map-selectors', (req, res) => {
+  res.json({
+    selectors: getMapSelectors(),
+    defaults: getDefaultMapSelectors(),
+    configPath: MAP_SELECTORS_CONFIG_PATH
+  });
+});
+
+app.post('/api/map-selectors', async (req, res) => {
+  try {
+    const incoming = req.body?.selectors && typeof req.body.selectors === 'object' ? req.body.selectors : req.body;
+    const selectors = await saveMapSelectors(incoming || {});
+    res.json({ ok: true, selectors, configPath: MAP_SELECTORS_CONFIG_PATH });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || 'Không thể lưu cấu hình selector.' });
+  }
+});
+
+app.post('/api/map-selectors/reset', async (req, res) => {
+  try {
+    const selectors = await resetMapSelectors();
+    res.json({ ok: true, selectors, configPath: MAP_SELECTORS_CONFIG_PATH });
+  } catch (err) {
+    res.status(500).json({ error: err?.message || 'Không thể khôi phục cấu hình mặc định.' });
+  }
+});
+
+app.use('/api/rank', createRankRouter({ puppeteer, supabase, broadcast }));
+app.use('/api/get-url', createGetUrlRouter({ puppeteer, broadcast, sessionCookie: SESSION_COOKIE }));
 
 app.get('/api/stream', (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
@@ -1200,8 +1525,10 @@ app.post('/api/start', async (req, res) => {
   const centerLat = Number.parseFloat(req.body?.centerLat);
   const centerLng = Number.parseFloat(req.body?.centerLng);
   const radiusKm = Number.parseFloat(req.body?.radiusKm);
-  // So tab song song: luon dung 1 tab de giam nguy co bi chan va de du doan hanh vi cuon/click.
-  const parallelTabs = 1;
+  const parallelTabsRaw = Number.parseInt(req.body?.parallelTabs, 10);
+  const parallelTabs = Number.isFinite(parallelTabsRaw) && parallelTabsRaw > 0
+    ? Math.min(4, Math.max(1, parallelTabsRaw))
+    : MAP_CRAWL_PARALLEL_TABS;
   const gridZoomRaw = Number.parseInt(req.body?.gridZoom, 10);
   const gridZoom = [15, 16, 17, 18].includes(gridZoomRaw) ? gridZoomRaw : 18;
   const boundary = req.body?.boundary && (req.body.boundary.type === 'Polygon' || req.body.boundary.type === 'MultiPolygon') && req.body.boundary.coordinates
@@ -1337,11 +1664,11 @@ app.get('/api/google-maps-search', async (req, res) => {
       });
     }
     page = await mapSearchBrowser.newPage();
-    page.setDefaultTimeout(15000);
+    await configureMapPageForSpeed(page);
 
     const searchUrl = `https://www.google.com/maps/search/${encodeURIComponent(query)}`;
     await page.goto(searchUrl, { waitUntil: 'domcontentloaded' });
-    await sleep(2500);
+    await sleep(Math.max(600, MAP_NAV_SETTLE_MS));
 
     const results = await page.evaluate(() => {
       const links = Array.from(document.querySelectorAll('div[role="feed"] a[href*="/maps/place/"]'));
@@ -1433,6 +1760,49 @@ async function fetchOverpass(query, timeoutMs = 30000) {
   }
   return null;
 }
+
+let vietnamLandBoundaryCache = null;
+let triedLoadVietnamLandBoundary = false;
+
+function toTurfFeature(geom) {
+  if (!geom || !geom.type || !geom.coordinates) return null;
+  if (geom.type === 'Polygon') return turfPolygon(geom.coordinates);
+  if (geom.type === 'MultiPolygon') return turfMultiPolygon(geom.coordinates);
+  return null;
+}
+
+async function getVietnamLandBoundaryCached() {
+  if (triedLoadVietnamLandBoundary) return vietnamLandBoundaryCache;
+  triedLoadVietnamLandBoundary = true;
+  try {
+    vietnamLandBoundaryCache = await getVietnamLandBoundaryFromOverpass();
+  } catch (_) {
+    vietnamLandBoundaryCache = null;
+  }
+  return vietnamLandBoundaryCache;
+}
+
+async function clipBoundaryToLand(boundary) {
+  if (!boundary || !boundary.type || !boundary.coordinates) return boundary;
+  if (boundary.type !== 'Polygon' && boundary.type !== 'MultiPolygon') return boundary;
+
+  const land = await getVietnamLandBoundaryCached();
+  if (!land) return boundary;
+
+  try {
+    const boundaryFeature = toTurfFeature(boundary);
+    const landFeature = toTurfFeature(land);
+    if (!boundaryFeature || !landFeature) return boundary;
+    const inter = intersect(featureCollection([boundaryFeature, landFeature]));
+    const geom = inter?.geometry;
+    if (!geom) return boundary;
+    if (geom.type === 'Polygon' || geom.type === 'MultiPolygon') return geom;
+    return boundary;
+  } catch (_) {
+    return boundary;
+  }
+}
+
 const NOMINATIM_SEARCH = 'https://nominatim.openstreetmap.org/search';
 const NOMINATIM_DETAILS = 'https://nominatim.openstreetmap.org/details';
 const VIETNAM_RELATION_ID = 49915;
@@ -1825,7 +2195,7 @@ async function fetchBoundaryFromGoogleMaps(placeName) {
     });
 
     await page.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 25000 });
-    await sleep(6000);
+    await sleep(Math.max(2200, MAP_NAV_SETTLE_MS * 2));
 
     if (!capturedBoundary) {
       const fromPage = await page.evaluate(() => {
@@ -1948,11 +2318,23 @@ app.get('/api/place-boundary', async (req, res) => {
     } catch (_) {}
   }
 
+  const displayNameFromNominatim = (data) => data?.localname || data?.name || q;
+  const fallbackByName = async () => {
+    if (!q) return null;
+    try {
+      const geom = await getGadmBoundary(1, { provinceName: q });
+      if (geom?.coordinates?.length && (geom.type === 'Polygon' || geom.type === 'MultiPolygon')) {
+        return { boundary: geom, display_name: q, source: 'gadm' };
+      }
+    } catch (_) {}
+    return null;
+  };
+
   if (!resolvedPlaceId && (!resolvedOsmType || !resolvedOsmId)) {
+    const fallback = await fallbackByName();
+    if (fallback) return res.json(fallback);
     return res.status(400).json({ error: 'Can q (ten dia danh) hoac place_id hoac (osmtype + osmid).' });
   }
-
-  const displayNameFromNominatim = (data) => data?.localname || data?.name || q;
 
   try {
     if (resolvedOsmType === 'R' && resolvedOsmId) {
@@ -1986,6 +2368,8 @@ app.get('/api/place-boundary', async (req, res) => {
         headers: { 'User-Agent': 'gg-map-scraper/1.0 (local)', 'Accept-Language': 'vi' }
       });
     } catch (_) {
+      const fallback = await fallbackByName();
+      if (fallback) return res.json(fallback);
       return res.json({
         boundary: null,
         display_name: q || (resolvedOsmId ? `Relation ${resolvedOsmId}` : ''),
@@ -1995,6 +2379,8 @@ app.get('/api/place-boundary', async (req, res) => {
     }
     if (!r.ok) {
       console.warn('[place-boundary] Nominatim details non-OK:', r.status);
+      const fallback = await fallbackByName();
+      if (fallback) return res.json(fallback);
       return res.json({
         boundary: null,
         display_name: q || (resolvedOsmId ? `Relation ${resolvedOsmId}` : ''),
@@ -2007,6 +2393,8 @@ app.get('/api/place-boundary', async (req, res) => {
     try {
       data = raw.startsWith('{') ? JSON.parse(raw) : null;
     } catch (_) {
+      const fallback = await fallbackByName();
+      if (fallback) return res.json(fallback);
       return res.json({
         boundary: null,
         display_name: q || (resolvedOsmId ? `Relation ${resolvedOsmId}` : ''),
@@ -2016,6 +2404,8 @@ app.get('/api/place-boundary', async (req, res) => {
     }
     let geom = data?.geometry;
     if (!geom || (geom.type !== 'Polygon' && geom.type !== 'MultiPolygon')) {
+      const fallback = await fallbackByName();
+      if (fallback) return res.json(fallback);
       return res.json({ boundary: null, display_name: displayNameFromNominatim(data), source: 'osm' });
     }
     geom = await clipBoundaryToLand(geom);
@@ -2181,6 +2571,8 @@ function normalizeAdminName(str) {
     .trim();
   s = s.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
   s = s.replace(/\s+/g, ' ').toLowerCase();
+  // GADM names often remove spaces (e.g. "HaNoi"), normalize both styles to compare reliably.
+  s = s.replace(/[\s\-_.']/g, '');
   return s;
 }
 
